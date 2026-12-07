@@ -1,0 +1,12 @@
+/target/
+/src-tauri/target/
+/node_modules/
+/dist/
+/packages/
+.env.local
+*.log
+*.swp
+.DS_Store
+Thumbs.db
+release/
+src-tauri/bin/

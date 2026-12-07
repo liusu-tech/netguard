@@ -1,0 +1,45 @@
+[package]
+name = "netguard-app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+resolver = "3"
+license = "MIT OR Apache-2.0"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+guard-discovery = { path = "../crates/guard-discovery" }
+guard-policy = { path = "../crates/guard-policy" }
+guard-probe = { path = "../crates/guard-probe" }
+guard-protocol = { path = "../crates/guard-protocol" }
+guard-tun = { path = "../crates/guard-tun" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt-multi-thread", "time"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

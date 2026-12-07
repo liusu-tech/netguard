@@ -1,0 +1,35 @@
+[package]
+name = "guard-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "netguardd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+guard-discovery.workspace = true
+guard-drivers.workspace = true
+guard-engine.workspace = true
+guard-policy.workspace = true
+guard-protocol.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+guard-platform-linux.workspace = true
+libc.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+guard-platform-windows.workspace = true
+windows-service.workspace = true
+windows-sys.workspace = true

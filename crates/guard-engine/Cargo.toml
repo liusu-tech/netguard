@@ -1,0 +1,21 @@
+[package]
+name = "guard-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+guard-drivers.workspace = true
+guard-policy.workspace = true
+guard-protocol.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

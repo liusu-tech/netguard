@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report / 安全漏洞私密上报
+    url: https://github.com/liusu-tech/netguard/security/advisories/new
+    about: Please report firewall bypasses, DNS/IPv6 leaks, or privilege issues privately rather than opening a public issue.

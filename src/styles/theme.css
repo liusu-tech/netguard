@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f7f8fa;
+  --sidebar-bg: #f1f4f8;
+  --surface: #ffffff;
+  --surface-muted: #f2f5f9;
+  --surface-hover: #edf2f7;
+  --border: #e4e9f1;
+  --border-strong: #d2dae6;
+  --fg: #131926;
+  --fg-muted: #667286;
+  --accent: #0d9488;
+  --accent-soft: #e6f7f5;
+  --accent-fg: #ffffff;
+  --dl: #0284c7;
+  --ul: #d97706;
+  --danger: #e11d48;
+  --warning: #d97706;
+  --success: #059669;
+  --sankey-node: #f3f6fa;
+  --sankey-node-active: #e4eff7;
+  --sankey-ribbon-proxy: #9cc6d6;
+  --sankey-ribbon-chain: #8abed8;
+  --sankey-ribbon-lan: #88ccb4;
+  --sankey-ribbon-block: #e49aa6;
+}
+
+.dark {
+  --bg: #0b1018;
+  --sidebar-bg: #0f1522;
+  --surface: #141c2c;
+  --surface-muted: #1b2538;
+  --surface-hover: #212d42;
+  --border: #243147;
+  --border-strong: #32435f;
+  --fg: #f1f5fb;
+  --fg-muted: #8f9fb8;
+  --accent: #14b8a6;
+  --accent-soft: #0f2f31;
+  --accent-fg: #042f2e;
+  --dl: #38bdf8;
+  --ul: #fbbf24;
+  --danger: #fb7185;
+  --warning: #fbbf24;
+  --success: #34d399;
+  --sankey-node: #1a2436;
+  --sankey-node-active: #22334c;
+  --sankey-ribbon-proxy: #3c7f99;
+  --sankey-ribbon-chain: #3b7da8;
+  --sankey-ribbon-lan: #2e8468;
+  --sankey-ribbon-block: #a64659;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}

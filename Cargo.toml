@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/guard-protocol",
+    "crates/guard-policy",
+    "crates/guard-drivers",
+    "crates/guard-tun",
+    "crates/guard-discovery",
+    "crates/guard-engine",
+    "crates/guard-platform-linux",
+    "crates/guard-platform-windows",
+    "crates/guard-platform-macos",
+    "crates/guard-daemon",
+    "crates/guard-cli",
+    "crates/guard-probe",
+]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/liusu-tech/netguard"
+homepage = "https://github.com/liusu-tech/netguard"
+description = "Cross-platform multi-engine fail-closed network isolation platform"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+ipnet = { version = "2.10", features = ["serde"] }
+libc = "0.2"
+libloading = "0.8"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+windows-service = "0.7"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+] }
+
+guard-protocol = { path = "crates/guard-protocol" }
+guard-policy = { path = "crates/guard-policy" }
+guard-drivers = { path = "crates/guard-drivers" }
+guard-tun = { path = "crates/guard-tun" }
+guard-discovery = { path = "crates/guard-discovery" }
+guard-probe = { path = "crates/guard-probe" }
+guard-engine = { path = "crates/guard-engine" }
+guard-platform-linux = { path = "crates/guard-platform-linux" }
+guard-platform-windows = { path = "crates/guard-platform-windows" }
+guard-platform-macos = { path = "crates/guard-platform-macos" }
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true

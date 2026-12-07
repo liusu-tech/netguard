@@ -1,0 +1,18 @@
+[package]
+name = "guard-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+guard-protocol.workspace = true
+libc.workspace = true
+smoltcp.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+libloading.workspace = true
+windows-sys.workspace = true

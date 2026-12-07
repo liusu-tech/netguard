@@ -1,0 +1,18 @@
+{
+  "bundle": {
+    "resources": {
+      "bin/netguardd.exe": "netguardd.exe",
+      "bin/netguard-ctl.exe": "netguard-ctl.exe",
+      "bin/wintun.dll": "wintun.dll",
+      "../LICENSE": "LICENSE"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "../deploy/windows/hooks.nsh",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
+}

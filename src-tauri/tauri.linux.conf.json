@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["nftables", "iproute2", "polkitd | policykit-1"],
+        "files": {
+          "/usr/lib/systemd/system/netguardd.service": "../deploy/linux/netguardd.service",
+          "/usr/lib/sysusers.d/netguard.conf": "../deploy/linux/netguard.sysusers",
+          "/usr/share/polkit-1/actions/org.netguard.isolation.policy": "../deploy/linux/org.netguard.isolation.policy"
+        }
+      }
+    }
+  }
+}

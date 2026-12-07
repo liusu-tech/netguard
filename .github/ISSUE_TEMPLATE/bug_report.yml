@@ -1,0 +1,50 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug in NetGuard (please redact all proxy credentials & real exit IPs)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Notice / 隐私提示**: Never paste real proxy UUIDs, passwords, subscription URLs, or personal residential exit IPs.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux (Ubuntu / Debian / Arch)
+        - macOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Active Proxy Engine / 代理核心引擎
+      options:
+        - Mihomo (NativeTun)
+        - Xray-core (UnifiedTunSocks5)
+        - V2Ray (UnifiedTunSocks5)
+        - sing-box (UnifiedTunSocks5)
+        - Custom Binary
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Status or Error Output / 脱敏状态或报错输出
+      render: json

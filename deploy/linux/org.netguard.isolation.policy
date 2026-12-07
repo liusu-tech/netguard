@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="org.netguard.isolation.manage">
+    <description>Manage NetGuard network isolation</description>
+    <description xml:lang="zh_CN">管理 NetGuard 严格网络隔离</description>
+    <message>Administrator authentication is required to change network isolation</message>
+    <message xml:lang="zh_CN">切换网络隔离需要管理员授权</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/netguard-ctl</annotate>
+  </action>
+</policyconfig>
