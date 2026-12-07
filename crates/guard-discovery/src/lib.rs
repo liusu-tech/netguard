@@ -89,6 +89,13 @@ pub async fn inspect_clash_file(
                         format!("unix://{p}")
                     }
                 })
+        })
+        .or_else(|| {
+            doc.get("external-controller-pipe")
+                .and_then(YamlValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
         });
     let secret = doc
         .get("secret")

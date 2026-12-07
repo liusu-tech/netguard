@@ -3,14 +3,57 @@ use ipnet::Ipv4Net;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-/// 判断某个 IPv4 是否属于常见代理/VPN 虚拟隧道专用网段（Clash/Mihomo 198.18/16、NetGuard 198.19/16、Sing-Box 172.19.0/24、Tailscale/CGNAT 100.64/10）。
+/// 判断某个 IPv4 是否属于常见代理/VPN 虚拟隧道专用网段（Clash/Mihomo 198.18/16、NetGuard 198.19/16、Sing-Box/Hiddify/NekoBox 172.19/16、Tailscale/CGNAT 100.64/10）。
 pub fn is_virtual_tunnel_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     ip.is_loopback()
         || ip.is_link_local()
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || (o[0] == 172 && o[1] == 19 && o[2] == 0)
+        || (o[0] == 172 && o[1] == 19)
         || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+/// 检测 `route print -4` 活动路由表中是否存在由其他外部代理 / VPN 软件（如 FlClash、Clash Verge、Mihomo Party、
+/// v2rayN TUN、Sing-Box、NekoBox、Hiddify、OpenVPN、WireGuard 等）创建的全局 `/0`、`/1` 或 `/2` 虚拟接管路由。
+pub fn has_active_external_tunnel_routes(output: &str, physical_gw: Ipv4Addr) -> bool {
+    let ng_nexthop = Ipv4Addr::new(198, 19, 247, 2);
+    let m0 = Ipv4Addr::new(0, 0, 0, 0);
+    let m1 = Ipv4Addr::new(128, 0, 0, 0);
+    let m2 = Ipv4Addr::new(192, 0, 0, 0);
+
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(dst) = parts[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(mask) = parts[1].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let is_global_split = (mask == m0 && dst == Ipv4Addr::UNSPECIFIED)
+            || (mask == m1 && (dst == Ipv4Addr::UNSPECIFIED || dst == Ipv4Addr::new(128, 0, 0, 0)))
+            || (mask == m2
+                && matches!(
+                    dst.octets(),
+                    [0, 0, 0, 0] | [64, 0, 0, 0] | [128, 0, 0, 0] | [192, 0, 0, 0]
+                ));
+        if !is_global_split {
+            continue;
+        }
+        if let Ok(gw) = parts[2].parse::<Ipv4Addr>() {
+            if gw != physical_gw && gw != ng_nexthop {
+                return true;
+            }
+        } else if let Ok(iface_ip) = parts[parts.len() - 2].parse::<Ipv4Addr>() {
+            // 兼容 On-link 点对点虚拟隧道（如 WireGuard / Wintun 无网关直连默认路由）
+            if is_virtual_tunnel_ipv4(iface_ip) && iface_ip != Ipv4Addr::new(198, 19, 247, 1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 从 `netsh interface ipv4 show route` 输出中语言无关地提取最优物理默认网关 `(gateway_ip, if_index)`。
@@ -208,5 +251,35 @@ No       System    256  192.168.1.0/24             12  以太网
         let (gw, idx) = parse_netsh_physical_gateway(netsh_sample).unwrap();
         assert_eq!(gw, Ipv4Addr::new(192, 168, 1, 1));
         assert_eq!(idx, 12);
+    }
+
+    #[test]
+    fn detects_external_tunnel_routes_across_flclash_singbox_and_openvpn() {
+        let phys_gw = Ipv4Addr::new(192, 168, 1, 1);
+        let pure_lan = r#"
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      192.168.1.1   192.168.1.100     25
+      192.168.1.0    255.255.255.0         On-link    192.168.1.100    281
+"#;
+        assert!(!has_active_external_tunnel_routes(pure_lan, phys_gw));
+
+        let with_flclash = r#"
+Active Routes:
+          0.0.0.0          0.0.0.0      192.168.1.1   192.168.1.100     25
+          0.0.0.0          0.0.0.0       198.18.0.2      198.18.0.1      0
+"#;
+        assert!(has_active_external_tunnel_routes(with_flclash, phys_gw));
+
+        let with_openvpn_split = r#"
+Active Routes:
+          0.0.0.0          0.0.0.0      192.168.1.1   192.168.1.100     25
+          0.0.0.0        128.0.0.0         10.8.0.1        10.8.0.6      5
+        128.0.0.0        128.0.0.0         10.8.0.1        10.8.0.6      5
+"#;
+        assert!(has_active_external_tunnel_routes(
+            with_openvpn_split,
+            phys_gw
+        ));
     }
 }

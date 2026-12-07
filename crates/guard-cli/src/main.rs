@@ -553,7 +553,10 @@ async fn main() -> Result<()> {
                             let _ = std::process::Command::new(sys32.join("ipconfig.exe"))
                                 .arg("/flushdns")
                                 .status();
-                            println!("离线应急恢复完成：已清除 NetGuard WFP 防火墙、NRPT DNS 策略、分裂路由并刷新 DNS。");
+                            guard_platform_windows::WindowsPlatform::rebind_external_monitors_after_teardown(
+                                None, None,
+                            );
+                            println!("离线应急恢复完成：已清除 NetGuard WFP 防火墙、NRPT DNS 策略、分裂路由并唤醒外部网络接口。");
                             return Ok(());
                         }
                         #[cfg(not(windows))]

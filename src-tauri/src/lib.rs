@@ -74,7 +74,7 @@ mod win_os_bridge {
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
@@ -84,7 +84,9 @@ mod win_os_bridge {
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, WM_SETTINGCHANGE,
+    };
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -771,8 +773,96 @@ mod win_os_bridge {
     const INTERNET_SETTINGS_KEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    /// 开启严格隔离时：若检测到外部代理软件（如 v2rayN / Clash Verge / CFW）开启了 Windows 系统代理 (ProxyEnable=1)，
-    /// 自动保存标记并临时置 0，防止浏览器流量发往被 WFP 阻断的外部本地代理端口，统一收口至 ng0 隧道。
+    /// 从 Windows 注册表 `ProxyServer` 字符串（如 `127.0.0.1:7890`、`localhost:10808`、`http=127.0.0.1:7890;https=127.0.0.1:7890`）
+    /// 中提取首个指向本机回环的代理端口地址，用于恢复系统代理前校验原外部代理程序是否仍在运行。
+    pub fn extract_local_proxy_addr(raw: &str) -> Option<std::net::SocketAddr> {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let after_eq = trimmed
+                .split_once('=')
+                .map(|(_, v)| v.trim())
+                .unwrap_or(trimmed);
+            let stripped = after_eq
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .trim_start_matches("socks5://")
+                .trim_start_matches("socks://")
+                .trim_end_matches('/');
+            if let Some(port_str) = stripped.strip_prefix("localhost:") {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port > 0 {
+                        return Some(std::net::SocketAddr::from((
+                            std::net::Ipv4Addr::LOCALHOST,
+                            port,
+                        )));
+                    }
+                }
+            } else if let Ok(addr) = stripped.parse::<std::net::SocketAddr>() {
+                if addr.ip().is_loopback() && addr.port() > 0 {
+                    return Some(addr);
+                }
+            }
+        }
+        None
+    }
+
+    fn read_reg_proxy_server(hkey: HKEY) -> Option<String> {
+        let val_name = to_wide("ProxyServer");
+        unsafe {
+            let mut rtype: u32 = 0;
+            let mut cb: u32 = 0;
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut rtype,
+                ptr::null_mut(),
+                &mut cb,
+            ) != ERROR_SUCCESS
+                || rtype != REG_SZ
+                || !(2..=4096).contains(&cb)
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
+            let mut actual_cb = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut rtype,
+                buf.as_mut_ptr().cast(),
+                &mut actual_cb,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    fn broadcast_internet_settings_changed() {
+        let param = to_wide("Internet Settings");
+        let mut result: usize = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                200,
+                &mut result,
+            );
+        }
+    }
+
+    /// 开启严格隔离时：若检测到外部代理软件（如 v2rayN / Clash Verge / CFW / NekoBox）开启了 Windows 系统代理 (ProxyEnable=1)，
+    /// 自动保存标记并临时置 0 + 广播刷新，防止浏览器与桌面客户端流量发往被阻断的外部代理端口，统一收口至 ng0 隧道。
     pub fn suspend_conflicting_user_proxy() {
         let subkey = to_wide(INTERNET_SETTINGS_KEY);
         let val_name = to_wide("ProxyEnable");
@@ -800,25 +890,34 @@ mod win_os_bridge {
                 (&mut cur_val as *mut u32).cast(),
                 &mut cb,
             );
+            let mut changed = false;
             if qrc == ERROR_SUCCESS && rtype == REG_DWORD && cur_val != 0 {
                 if let Some(flag) = sysproxy_flag_path() {
                     let _ = std::fs::write(flag, b"1");
                 }
                 let zero: u32 = 0;
-                let _ = RegSetValueExW(
+                if RegSetValueExW(
                     hkey,
                     val_name.as_ptr(),
                     0,
                     REG_DWORD,
                     (&zero as *const u32).cast(),
                     std::mem::size_of::<u32>() as u32,
-                );
+                ) == ERROR_SUCCESS
+                {
+                    changed = true;
+                }
             }
             let _ = RegCloseKey(hkey);
+            if changed {
+                broadcast_internet_settings_changed();
+            }
         }
     }
 
-    /// 关闭隔离或应急恢复时：若开启前曾自动挂起外部代理软件的系统代理，原样恢复 ProxyEnable=1。
+    /// 关闭隔离或应急恢复时：若开启前曾自动挂起外部代理软件的系统代理，
+    /// 先探测原外部本地代理端口是否仍存活监听——仅当原软件仍在运行时才恢复 `ProxyEnable=1` 并广播刷新；
+    /// 若原软件在隔离期间已被用户关闭，则保持 `ProxyEnable=0`，杜绝将系统代理恢复到死端口导致全机软件无法联网或拉取订阅！
     pub fn restore_suspended_user_proxy() {
         let Some(flag) = sysproxy_flag_path() else {
             return;
@@ -829,28 +928,49 @@ mod win_os_bridge {
         let subkey = to_wide(INTERNET_SETTINGS_KEY);
         let val_name = to_wide("ProxyEnable");
         let mut hkey: HKEY = ptr::null_mut();
+        let mut changed = false;
         unsafe {
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 subkey.as_ptr(),
                 0,
-                KEY_SET_VALUE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
                 &mut hkey,
             ) == ERROR_SUCCESS
             {
-                let one: u32 = 1;
-                let _ = RegSetValueExW(
-                    hkey,
-                    val_name.as_ptr(),
-                    0,
-                    REG_DWORD,
-                    (&one as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
+                let should_reenable = match read_reg_proxy_server(hkey)
+                    .as_deref()
+                    .and_then(extract_local_proxy_addr)
+                {
+                    Some(local_addr) => std::net::TcpStream::connect_timeout(
+                        &local_addr,
+                        std::time::Duration::from_millis(150),
+                    )
+                    .is_ok(),
+                    // 若 ProxyServer 为企业远程网关（非 127.0.0.1/localhost），按原样恢复
+                    None => true,
+                };
+                if should_reenable {
+                    let one: u32 = 1;
+                    if RegSetValueExW(
+                        hkey,
+                        val_name.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        (&one as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    ) == ERROR_SUCCESS
+                    {
+                        changed = true;
+                    }
+                }
                 let _ = RegCloseKey(hkey);
             }
         }
         let _ = std::fs::remove_file(flag);
+        if changed {
+            broadcast_internet_settings_changed();
+        }
     }
 
     /// 非特权枚举当前正在运行的 `netguardd.exe` 进程路径，并核对其 SHA-256 是否与当前版本一致。
@@ -2162,6 +2282,9 @@ async fn guard_ensure_daemon() -> Result<String, String> {
                         .map(win_os_bridge::running_daemon_matches_sha256)
                         .unwrap_or(true)
                 });
+            if st.phase == Phase::Normal {
+                win_os_bridge::restore_suspended_user_proxy();
+            }
             if sha_matches || st.phase != Phase::Normal {
                 return Ok("已连接运行中的 NetGuard 守护进程。".to_string());
             }
@@ -3059,5 +3182,25 @@ SERVICE_NAME: NetGuardService
         assert!(validate_iana_timezone("../etc/localtime").is_err());
         assert_eq!(locale_for_country(Some("US")).0, "en-US");
         assert_eq!(locale_for_country(Some("JP")).0, "ja-JP");
+    }
+
+    #[test]
+    fn parses_windows_local_proxy_server_formats_accurately() {
+        assert_eq!(
+            win_os_bridge::extract_local_proxy_addr("127.0.0.1:7890"),
+            Some("127.0.0.1:7890".parse().unwrap())
+        );
+        assert_eq!(
+            win_os_bridge::extract_local_proxy_addr("http=127.0.0.1:10809;https=127.0.0.1:10809"),
+            Some("127.0.0.1:10809".parse().unwrap())
+        );
+        assert_eq!(
+            win_os_bridge::extract_local_proxy_addr("localhost:7897"),
+            Some("127.0.0.1:7897".parse().unwrap())
+        );
+        assert_eq!(
+            win_os_bridge::extract_local_proxy_addr("proxy.corp.example.com:8080"),
+            None
+        );
     }
 }

@@ -194,3 +194,22 @@ proxies:
     );
     assert_eq!(client.nodes[0].latency_ms, Some(188));
 }
+
+#[cfg(windows)]
+#[test]
+fn validates_local_windows_named_pipe_controller_and_rejects_remote_unc() {
+    use guard_discovery::controller::{parse_controller_endpoint, ControllerEndpoint};
+
+    assert_eq!(
+        parse_controller_endpoint(r"\\.\pipe\verge-mihomo").unwrap(),
+        ControllerEndpoint::NamedPipe(r"\\.\pipe\verge-mihomo".into())
+    );
+    assert_eq!(
+        parse_controller_endpoint("pipe://mihomo-party").unwrap(),
+        ControllerEndpoint::NamedPipe(r"\\.\pipe\mihomo-party".into())
+    );
+    // Remote SMB UNC pipe or path traversal MUST be rejected!
+    assert!(parse_controller_endpoint(r"\\192.168.1.50\pipe\verge-mihomo").is_err());
+    assert!(parse_controller_endpoint(r"\\.\pipe\..\evil").is_err());
+    assert!(parse_controller_endpoint(r"\\.\pipe\sub\nested").is_err());
+}

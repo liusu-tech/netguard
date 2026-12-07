@@ -2,7 +2,7 @@ use guard_policy::{parse_private_lan_cidr, DialerIdentity, FirewallPolicy};
 use guard_protocol::{LanAccessMode, LanDirection, LanPortSpec, LanProto, TransportProto};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 pub const NETGUARD_WFP_PROVIDER_GUID: &str = "4b7f8d32-9e54-4a12-8b3d-2a7c1f910001";
 pub const NETGUARD_WFP_SUBLAYER_GUID: &str = "4b7f8d32-9e54-4a12-8b3d-2a7c1f910002";
@@ -101,6 +101,26 @@ pub fn compile_wfp_transaction(policy: &FirewallPolicy) -> WfpTransactionPlan {
             proto: None,
             only_non_tun_interfaces: false,
             description: "Allow local loopback (needed for guard-tun <-> local SOCKS5)".into(),
+        });
+        filters.push(WfpFilterRule {
+            name: format!("ng_permit_loopback_v6_{suffix}"),
+            layer: WfpLayer::AleAuthConnectV6,
+            action: WfpAction::Permit,
+            weight: 15,
+            persistent,
+            boottime,
+            match_app_path: None,
+            match_service_sid: None,
+            remote_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            remote_cidr: None,
+            remote_port: None,
+            remote_port_range: None,
+            local_port: None,
+            local_port_range: None,
+            proto: None,
+            only_non_tun_interfaces: false,
+            description:
+                "Allow local IPv6 loopback ::1 (preserves localhost IPC for external apps)".into(),
         });
         filters.push(WfpFilterRule {
             name: format!("ng_permit_dhcp_v4_{suffix}"),
@@ -637,5 +657,19 @@ mod tests {
             .find(|f| f.name == "ng_block_smhnr_dns_853_Udp")
             .expect("UDP 853 DoQ block rule must exist");
         assert!(doq.weight > inbound_range.weight);
+
+        // IPv6 local loopback ::1 must outrank catch-all IPv6 block so localhost IPC never stalls.
+        let v6_loopback = plan
+            .filters
+            .iter()
+            .find(|f| f.name == "ng_permit_loopback_v6_persistent")
+            .expect("IPv6 ::1 loopback permit rule must exist");
+        let v6_block = plan
+            .filters
+            .iter()
+            .find(|f| f.name == "ng_block_all_v6_persistent")
+            .expect("IPv6 catch-all block rule must exist");
+        assert_eq!(v6_loopback.remote_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(v6_loopback.weight > v6_block.weight);
     }
 }

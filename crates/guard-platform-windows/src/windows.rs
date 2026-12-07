@@ -7,7 +7,8 @@
 
 use crate::nrpt_win32::{apply_nrpt_dns_rule, remove_nrpt_dns_rule};
 use crate::parse_net::{
-    parse_netsh_physical_gateway, parse_windows_netstat_sessions, parse_windows_route_print,
+    has_active_external_tunnel_routes, parse_netsh_physical_gateway,
+    parse_windows_netstat_sessions, parse_windows_route_print,
 };
 use crate::wfp_plan::{
     compile_wfp_transaction, NETGUARD_WFP_PROVIDER_GUID, NETGUARD_WFP_SUBLAYER_GUID,
@@ -512,10 +513,28 @@ impl WindowsPlatform {
             }
         }
 
-        // 清理热切换后不再使用的旧节点 /32 路由。
+        // 清理热切换后不再使用的旧节点 /32 路由（显式绑定物理网关，避免误删其他 VPN 同目标路由）。
         for stale in prev_routes.difference(&desired) {
             let dst = stale.to_string();
-            let _ = Self::run_sys32("route.exe", &["DELETE", &dst, "MASK", "255.255.255.255"]);
+            if let Some(idx) = if_idx {
+                let idx_str = idx.to_string();
+                let _ = Self::run_sys32(
+                    "route.exe",
+                    &[
+                        "DELETE",
+                        &dst,
+                        "MASK",
+                        "255.255.255.255",
+                        &gw_str,
+                        "IF",
+                        &idx_str,
+                    ],
+                );
+            }
+            let _ = Self::run_sys32(
+                "route.exe",
+                &["DELETE", &dst, "MASK", "255.255.255.255", &gw_str],
+            );
         }
 
         if let Ok(mut g) = self.inner.lock() {
@@ -1045,6 +1064,84 @@ impl WindowsPlatform {
             connections,
         }
     }
+
+    /// 在 WFP 防火墙彻底卸除后，若检测到本机存在正在运行并接管全局路由（`/0`、`/1` 或 `/2`）的外部代理 / VPN 虚拟网卡
+    /// （如 FlClash、Clash Verge、Mihomo Party、v2rayN TUN、Sing-Box、NekoBox、Hiddify、OpenVPN、WireGuard 等），
+    /// 自动向真实物理网关施加短暂的 `/2 -> 物理网关` 路由回绑脉冲并清理 DNS 负缓存：
+    /// 1. 触发 Windows `NotifyRouteChange2`，使外部软件的 `auto-detect-interface` / `DefaultInterfaceMonitor` 重新绑定至真实物理网卡，
+    ///    彻底消除 `ng0` 销毁后因外部 TUN 自身 `Metric=0` 路由遮蔽而永久悬空在旧 `ng0` 上的死锁；
+    /// 2. 在防火墙已完全放开的状态下唤醒外部内核立即重建上游连接与 DoH/DoT DNS 连接池，防止关闭隔离后外部软件假死或无法拉取新订阅。
+    pub fn rebind_external_monitors_after_teardown(
+        cached_gw: Option<Ipv4Addr>,
+        cached_if_idx: Option<u32>,
+    ) {
+        let route_out = Self::run_sys32("route.exe", &["print", "-4"]).unwrap_or_default();
+        let (gw, if_idx) = match cached_gw {
+            Some(g) => (Some(g), cached_if_idx),
+            None => {
+                let netsh_gw =
+                    Self::run_sys32("netsh.exe", &["interface", "ipv4", "show", "route"])
+                        .ok()
+                        .and_then(|out| parse_netsh_physical_gateway(&out));
+                match netsh_gw {
+                    Some((g, idx)) => (Some(g), Some(idx)),
+                    None => (parse_windows_route_print(&route_out).0, None),
+                }
+            }
+        };
+
+        let Some(gw_ip) = gw else {
+            return;
+        };
+        if !has_active_external_tunnel_routes(&route_out, gw_ip) {
+            return;
+        }
+
+        let gw_str = gw_ip.to_string();
+        let pulse_nets = ["0.0.0.0", "64.0.0.0", "128.0.0.0", "192.0.0.0"];
+        for net in pulse_nets {
+            let added_with_if = if let Some(idx) = if_idx {
+                let idx_str = idx.to_string();
+                Self::run_sys32(
+                    "route.exe",
+                    &[
+                        "ADD",
+                        net,
+                        "MASK",
+                        "192.0.0.0",
+                        &gw_str,
+                        "METRIC",
+                        "1",
+                        "IF",
+                        &idx_str,
+                    ],
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            if !added_with_if {
+                let _ = Self::run_sys32(
+                    "route.exe",
+                    &["ADD", net, "MASK", "192.0.0.0", &gw_str, "METRIC", "1"],
+                );
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(350));
+
+        for net in pulse_nets {
+            if let Some(idx) = if_idx {
+                let idx_str = idx.to_string();
+                let _ = Self::run_sys32(
+                    "route.exe",
+                    &["DELETE", net, "MASK", "192.0.0.0", &gw_str, "IF", &idx_str],
+                );
+            }
+            let _ = Self::run_sys32("route.exe", &["DELETE", net, "MASK", "192.0.0.0", &gw_str]);
+        }
+        let _ = Self::run_sys32("ipconfig.exe", &["/flushdns"]);
+    }
 }
 
 impl Platform for WindowsPlatform {
@@ -1186,12 +1283,20 @@ impl Platform for WindowsPlatform {
     }
 
     fn remove_firewall(&self) -> Result<(), EngineError> {
-        if let Ok(mut g) = self.inner.lock() {
-            g.wfp_monitor = None;
-        }
+        let (cached_gw, cached_if_idx) = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| {
+                g.wfp_monitor = None;
+                (g.physical_gateway, g.physical_if_index)
+            })
+            .unwrap_or((None, None));
         self.counters.reset();
         remove_wfp_rules(NETGUARD_WFP_PROVIDER_GUID, NETGUARD_WFP_SUBLAYER_GUID)
-            .map_err(|e| EngineError::new(ErrorCode::RestoreFailed, e))
+            .map_err(|e| EngineError::new(ErrorCode::RestoreFailed, e))?;
+        Self::rebind_external_monitors_after_teardown(cached_gw, cached_if_idx);
+        Ok(())
     }
 
     fn is_firewall_active(&self) -> Result<bool, EngineError> {

@@ -15,13 +15,15 @@ pub struct ClashRuntimeState {
     pub latencies_ms: HashMap<String, u32>,
 }
 
-/// Strict local-only controller endpoint: either loopback TCP (`127.0.0.1` / `::1`)
-/// or a local Unix domain socket (used by Clash Verge Rev v2 via `external-controller-unix`).
+/// Strict local-only controller endpoint: loopback TCP (`127.0.0.1` / `::1`),
+/// local Unix domain socket (`external-controller-unix`), or local Windows Named Pipe (`external-controller-pipe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerEndpoint {
     LoopbackTcp(SocketAddr),
     #[cfg(unix)]
     UnixSocket(PathBuf),
+    #[cfg(windows)]
+    NamedPipe(String),
 }
 
 impl From<SocketAddr> for ControllerEndpoint {
@@ -82,6 +84,36 @@ pub fn parse_controller_endpoint(raw: &str) -> Result<ControllerEndpoint, Discov
             )));
         }
         return Ok(ControllerEndpoint::UnixSocket(path));
+    }
+
+    #[cfg(windows)]
+    {
+        let normalized_pipe = trimmed.strip_prefix("pipe://").unwrap_or(trimmed).trim();
+        let lower = normalized_pipe.to_ascii_lowercase();
+        if lower.starts_with(r"\\.\pipe\") || trimmed.starts_with("pipe://") {
+            if normalized_pipe.contains('\0')
+                || normalized_pipe.contains('\r')
+                || normalized_pipe.contains('\n')
+                || normalized_pipe.contains("..")
+            {
+                return Err(DiscoveryError::SecurityRejected(
+                    "Windows 命名管道控制器路径包含非法字符".into(),
+                ));
+            }
+            let pipe_leaf = if lower.starts_with(r"\\.\pipe\") {
+                &normalized_pipe[r"\\.\pipe\".len()..]
+            } else {
+                normalized_pipe
+            };
+            if pipe_leaf.is_empty() || pipe_leaf.contains('\\') || pipe_leaf.contains('/') {
+                return Err(DiscoveryError::SecurityRejected(format!(
+                    "安全拒绝：仅允许连接本机 \\\\.\\pipe\\ 控制器 ({trimmed})"
+                )));
+            }
+            return Ok(ControllerEndpoint::NamedPipe(format!(
+                r"\\.\pipe\{pipe_leaf}"
+            )));
+        }
     }
 
     Ok(ControllerEndpoint::LoopbackTcp(parse_loopback_controller(
@@ -206,6 +238,15 @@ async fn controller_http(
             .await
             .map_err(|_| DiscoveryError::Controller("连接 Unix 代理控制器超时".into()))?
             .map_err(|e| DiscoveryError::Controller(format!("无法连接 Unix 代理控制器: {e}")))?;
+            exchange_http(stream, "localhost", method, path, secret, body).await
+        }
+        #[cfg(windows)]
+        ControllerEndpoint::NamedPipe(pipe_path) => {
+            let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(pipe_path)
+                .map_err(|e| {
+                    DiscoveryError::Controller(format!("无法连接 Windows 管道代理控制器: {e}"))
+                })?;
             exchange_http(stream, "localhost", method, path, secret, body).await
         }
     }
