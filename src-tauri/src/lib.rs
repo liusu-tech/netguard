@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod cdp_shield;
+
 use guard_discovery::resolve::resolve_domain_consensus_via_socks5;
 use guard_policy::{
     import_clash_yaml, import_singbox_json, import_uri_lines, import_xray_json, IsolationProfile,
@@ -2722,6 +2725,44 @@ fn locate_chromium_browser_win() -> Option<(&'static str, std::path::PathBuf)> {
 /// 在【完全不修改系统真实时钟与显示语言】的前提下，启动独立防关联浏览器会话：
 /// 通过进程级环境变量 `TZ` 与独立 `--user-data-dir`、`--lang`、`--accept-lang` 及 WebRTC 隐私策略，
 /// 使该浏览器窗口内的网页 JS (`Intl` / `Date` / `navigator.language`) 100% 识别为出口地区时区与语言。
+#[cfg(windows)]
+fn spawn_aligned_chromium_process(
+    browser_exe: &Path,
+    profile_dir: &Path,
+    clean_tz: &str,
+    posix_locale: &str,
+    lang_tag: &str,
+    accept_lang: &str,
+) -> Result<std::process::Child, std::io::Error> {
+    std::process::Command::new(browser_exe)
+        .env("TZ", clean_tz)
+        .env("LANG", posix_locale)
+        .env("LC_ALL", posix_locale)
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--remote-debugging-port=0")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg(format!("--lang={lang_tag}"))
+        .arg(format!("--accept-lang={accept_lang}"))
+        .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("about:blank")
+        .spawn()
+}
+
+/// 仅关闭占用了 `aligned-browser-profile` 隔离目录且未开启本地 CDP 端口的旧版遗留窗口（绝不影响用户的日常主浏览器进程）。
+#[cfg(windows)]
+async fn close_legacy_unshielded_aligned_browser() {
+    let ps_exe = std::env::var("SystemRoot")
+        .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .unwrap_or_else(|_| r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into());
+    let script = "Get-CimInstance Win32_Process -Filter \"(Name='chrome.exe' OR Name='msedge.exe') AND CommandLine LIKE '%aligned-browser-profile%'\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    let mut cmd = tokio::process::Command::new(&ps_exe);
+    cmd.creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), cmd.status()).await;
+}
+
 #[tauri::command]
 async fn guard_launch_aligned_browser(
     timezone: String,
@@ -2742,22 +2783,80 @@ async fn guard_launch_aligned_browser(
             .map_err(|e| format!("创建独立防关联配置目录失败: {e}"))?;
         let _ = win_os_bridge::apply_private_user_admin_dacl(&profile_dir);
 
-        std::process::Command::new(&browser_exe)
-            .env("TZ", &clean_tz)
-            .env("LANG", &posix_locale)
-            .env("LC_ALL", &posix_locale)
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg(format!("--lang={lang_tag}"))
-            .arg(format!("--accept-lang={accept_lang}"))
-            .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("https://claude.ai")
-            .spawn()
-            .map_err(|e| format!("启动 {browser_name} 隔离会话失败: {e}"))?;
+        // 1. 若已有新版受保护的防关联浏览器在线运行，直接通过本地回环 CDP 热更新时区/区域/中文字体护盾并新开标签页。
+        if let Some((port, ws_path)) = cdp_shield::try_connect_existing_devtools(&profile_dir).await
+        {
+            cdp_shield::attach_and_spawn_cdp_shield(
+                port,
+                ws_path,
+                clean_tz.clone(),
+                lang_tag.to_string(),
+                "https://claude.ai".to_string(),
+                true,
+            )
+            .await?;
+            return Ok(format!(
+                "已同步更新运行中的 {browser_name} 防关联窗口并新开标签页（原生时区：{clean_tz}，语言：{lang_tag}，中文字体与 WebRTC 指纹护盾已激活）。"
+            ));
+        }
+
+        // 2. 清理陈旧端口文件并拉起全新受保护实例（先停在 about:blank，待 C++ 时区与字体护盾挂载完毕后再导航）。
+        let port_file = profile_dir.join("DevToolsActivePort");
+        let _ = std::fs::remove_file(&port_file);
+
+        let mut child = spawn_aligned_chromium_process(
+            &browser_exe,
+            &profile_dir,
+            &clean_tz,
+            &posix_locale,
+            lang_tag,
+            accept_lang,
+        )
+        .map_err(|e| format!("启动 {browser_name} 隔离会话失败: {e}"))?;
+
+        let mut active_ep: Option<(u16, String)> = None;
+        let mut retried_legacy = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if let Some(ep) = cdp_shield::try_connect_existing_devtools(&profile_dir).await {
+                active_ep = Some(ep);
+                break;
+            }
+            if !retried_legacy && matches!(child.try_wait(), Ok(Some(_))) {
+                // 新进程将启动参数委托给了未开启 CDP 的旧版 aligned-browser-profile 残留窗口后退出：
+                // 精准回收该旧隔离窗口并重拉起带完整原生时区与字体护盾的新实例（不影响用户日常主浏览器）。
+                retried_legacy = true;
+                close_legacy_unshielded_aligned_browser().await;
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = std::fs::remove_file(&port_file);
+                child = spawn_aligned_chromium_process(
+                    &browser_exe,
+                    &profile_dir,
+                    &clean_tz,
+                    &posix_locale,
+                    lang_tag,
+                    accept_lang,
+                )
+                .map_err(|e| format!("重启 {browser_name} 受保护隔离会话失败: {e}"))?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        }
+
+        let (port, ws_path) = active_ep
+            .ok_or_else(|| format!("等待 {browser_name} 本地防关联护盾通道就绪超时，请重试。"))?;
+
+        cdp_shield::attach_and_spawn_cdp_shield(
+            port,
+            ws_path,
+            clean_tz.clone(),
+            lang_tag.to_string(),
+            "https://claude.ai".to_string(),
+            false,
+        )
+        .await?;
 
         Ok(format!(
-            "已启动 {browser_name} 独立防关联窗口（会话时区：{clean_tz}，语言：{lang_tag}，本机真实系统时区与语言未作任何修改）。"
+            "已启动 {browser_name} 原生防关联窗口（C++ 时区：{clean_tz}，语言：{lang_tag}，中文字体与 WebRTC 指纹护盾已生效，宿主机系统真实设置未作任何修改）。"
         ))
     }
 
@@ -2770,7 +2869,8 @@ async fn guard_launch_aligned_browser(
     }
 }
 
-/// 启动临时注入了出口时区 (`TZ`) 与语言 (`LANG` / `LC_ALL`) 的独立终端窗口（供 Claude Code / Node / Python 等 CLI 工具使用，不改系统真实设置）。
+/// 启动临时注入了出口时区 (`TZ`)、语言 (`LANG` / `LC_ALL`) 与区域 Culture 的独立终端窗口
+/// （供 Claude Code / Node / Python 等 CLI 工具使用，Node V8 原生识别 TZ 环境变量，不改系统真实设置）。
 #[tauri::command]
 async fn guard_launch_aligned_terminal(
     timezone: String,
@@ -2788,7 +2888,9 @@ async fn guard_launch_aligned_terminal(
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into()
             });
         let banner = format!(
-            "Write-Host '[NetGuard 防关联隔离终端] 当前窗口进程已临时注入 TZ={clean_tz} / LANG={posix_locale}（未修改 Windows 系统真实时区与语言）' -ForegroundColor Cyan"
+            "chcp 65001 >$null; \
+             try {{ [System.Threading.Thread]::CurrentThread.CurrentCulture = '{lang_tag}'; [System.Threading.Thread]::CurrentThread.CurrentUICulture = '{lang_tag}' }} catch {{}}; \
+             Write-Host '[NetGuard 防关联隔离终端] 当前窗口进程已对齐 TZ={clean_tz} / LANG={posix_locale}（Claude Code / Node.js / Python 原生生效，未修改 Windows 系统真实时区与语言）' -ForegroundColor Cyan"
         );
         std::process::Command::new(&ps_exe)
             .env("TZ", &clean_tz)

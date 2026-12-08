@@ -849,11 +849,11 @@ export function HomeDiagnosticsPanel({
               <button
                 type="button"
                 onClick={() => void onLaunchAlignedBrowser()}
-                title="不修改 Windows 真实系统时间与语言，仅为独立浏览器会话临时注入出口时区与语言"
+                title="不修改 Windows 真实系统时间与字体，为独立浏览器原生覆写系统时区/偏移、语言并屏蔽中文字体探测"
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:opacity-95 cursor-pointer"
               >
                 <ExternalLink className="w-3 h-3" />
-                启动防关联浏览器（临时对齐时区/语言）
+                启动防关联浏览器（对齐时区/语言/字体）
               </button>
             )}
             {onLaunchAlignedTerminal && (
@@ -897,8 +897,8 @@ export function HomeDiagnosticsPanel({
             <code className="font-mono">{deviceFp.language}</code>（始终保持不修改）
           </span>
           <span>
-            防关联启动器仅向独立浏览器 / CLI 进程注入临时{' '}
-            <code className="font-mono">TZ={ipTz ?? 'America/Los_Angeles'}</code> 与目标语言
+            防关联启动器在引擎底层对齐{' '}
+            <code className="font-mono">{ipTz ?? 'America/Los_Angeles'}</code> 时区偏移、语言并屏蔽中文字体枚举
           </span>
         </div>
 
