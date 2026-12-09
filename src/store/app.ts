@@ -119,13 +119,26 @@ const EMPTY_CONNECTIONS: ConnectionsSnapshot = {
   connections: [],
 };
 
-const ENABLE_STEPS = [
-  '校验节点与引擎',
-  '授权并预编译规则',
-  '锁定 WFP 内核防火墙',
-  '挂载 ng0 隧道与路由',
-  '确认隧道连通就绪',
-];
+let unsubscribeStatusListener: (() => void) | null = null;
+
+function isMacHost(osBrowser?: string, platform?: string): boolean {
+  if (platform === 'macos') return true;
+  if (osBrowser && osBrowser.startsWith('macOS')) return true;
+  if (typeof navigator !== 'undefined' && (navigator.userAgent || '').includes('Mac')) {
+    return true;
+  }
+  return false;
+}
+
+function buildEnableSteps(isMac: boolean): string[] {
+  return [
+    '校验节点与引擎',
+    '授权并预编译规则',
+    isMac ? '锁定 PF 内核防火墙' : '锁定内核防火墙',
+    isMac ? '挂载 utun 隧道与路由' : '挂载 TUN 隧道与路由',
+    '确认隧道连通就绪',
+  ];
+}
 
 const ROTATE_STEPS = [
   '扩展新旧节点并集规则',
@@ -184,7 +197,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ipHistory: [],
     deviceFp: collectLocalDeviceFingerprint(),
     hideIp: false,
-    logs: INITIAL_LOGS,
+    logs: !isTauriRuntime() || isMockForced() ? INITIAL_LOGS : [],
     selectedEngine: 'Mihomo',
     selectedNodeIds: [],
     restoreExternalTunOnDisable: true,
@@ -253,23 +266,28 @@ export const useAppStore = create<AppState>((set, get) => {
           error: null,
           daemonStarting: false,
         });
-        backend.subscribeStatus((next) => set({ status: next }));
+        if (unsubscribeStatusListener) {
+          unsubscribeStatusListener();
+          unsubscribeStatusListener = null;
+        }
+        unsubscribeStatusListener = backend.subscribeStatus((next) => set({ status: next }));
         await get().runDiagnostics();
       };
 
+      let attemptedEnsure = false;
       try {
         // 真实 Tauri 环境下优先核验后台守护进程在线且版本一致（若残留旧版守护进程则自动平滑升级替换）。
         if (isTauriRuntime() && !isMockForced()) {
+          attemptedEnsure = true;
           set({ daemonStarting: true, error: null });
           const msg = await backend.ensureDaemon();
-          if (msg.includes('升级') || msg.includes('成功启动')) {
+          if (msg.includes('升级') || msg.includes('成功')) {
             pushLog('success', 'guard-daemon', msg);
           }
         }
         await loadConnectedState();
       } catch (firstErr) {
-        // 便携版开箱即用：真实 Tauri 环境下首次连接失败时，自动触发一次 UAC 拉起便携后台守护进程。
-        if (isTauriRuntime() && !isMockForced()) {
+        if (isTauriRuntime() && !isMockForced() && !attemptedEnsure) {
           set({ daemonStarting: true, error: null });
           try {
             const msg = await backend.ensureDaemon();
@@ -289,6 +307,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         const enginesDir = await enginesDirPromise;
         set({
+          daemonStarting: false,
           enginesDir,
           error: formatError(firstErr, '无法读取守护进程状态'),
         });
@@ -307,7 +326,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         set({
           daemonStarting: false,
-          error: formatError(err, '启动守护进程失败，请以管理员身份运行 netguardd.exe serve'),
+          error: formatError(err, '启动特权守护进程失败，请确认已完成系统管理员授权'),
         });
       }
     },
@@ -584,6 +603,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async enable() {
       const backend = getBackend();
+      const isMac = isMacHost(get().deviceFp.osBrowser, get().status?.capabilities.platform);
+      const enableSteps = buildEnableSteps(isMac);
+      const fwLabel = isMac ? 'PF' : 'WFP';
+      const tunLabel = isMac ? 'utun' : 'ng0';
       set({
         busy: true,
         error: null,
@@ -593,7 +616,7 @@ export const useAppStore = create<AppState>((set, get) => {
           totalSteps: 5,
           stageLabel: '正在校验主备节点与沙箱核心...',
           detail: '自动匹配已就绪代理引擎并校验物理首跳路由配置',
-          steps: ENABLE_STEPS,
+          steps: enableSteps,
         },
       });
 
@@ -653,8 +676,10 @@ export const useAppStore = create<AppState>((set, get) => {
             step: 2,
             totalSteps: 5,
             stageLabel: '等待管理员授权并预编译内核策略...',
-            detail: '如弹出系统 UAC 授权提示，请点击「是」继续执行',
-            steps: ENABLE_STEPS,
+            detail: isMac
+              ? '如弹出系统管理员 / Touch ID 授权提示，请确认授权以继续执行'
+              : '如弹出系统 UAC 授权提示，请点击「是」继续执行',
+            steps: enableSteps,
           },
         });
 
@@ -672,7 +697,7 @@ export const useAppStore = create<AppState>((set, get) => {
                     transitionProgress: {
                       ...cur,
                       step: 3,
-                      stageLabel: '正在锁定 WFP 内核防火墙...',
+                      stageLabel: `正在锁定 ${fwLabel} 内核防火墙...`,
                       detail: '优先封堵物理网卡直连与 IPv6，确保零空窗防泄漏',
                     },
                   });
@@ -685,8 +710,8 @@ export const useAppStore = create<AppState>((set, get) => {
                     transitionProgress: {
                       ...cur,
                       step: 4,
-                      stageLabel: `正在拉起 ${selectedEngine} 并挂载 ng0 虚拟网卡...`,
-                      detail: '注入 /2 全局压制路由、Fake-IP 隧道 DNS 并探测远端节点连通性',
+                      stageLabel: `正在拉起 ${selectedEngine} 并挂载 ${tunLabel} 虚拟网卡...`,
+                      detail: '注入 /2 全局压制路由、隧道 DNS 并探测远端节点连通性',
                     },
                   });
                 } else if (Date.now() - startedAt > 1400 && cur.step === 2) {
@@ -694,8 +719,8 @@ export const useAppStore = create<AppState>((set, get) => {
                     transitionProgress: {
                       ...cur,
                       step: 3,
-                      stageLabel: '正在锁定 WFP 防火墙并初始化隧道...',
-                      detail: '内核过滤事务提交中，正在准备虚拟网卡 ng0',
+                      stageLabel: `正在锁定 ${fwLabel} 防火墙并初始化隧道...`,
+                      detail: `内核过滤规则提交中，正在准备虚拟网卡 ${tunLabel}`,
                     },
                   });
                 } else if (Date.now() - startedAt > 2800 && cur.step === 3) {
@@ -704,7 +729,7 @@ export const useAppStore = create<AppState>((set, get) => {
                       ...cur,
                       step: 4,
                       stageLabel: `正在建立 ${selectedEngine} 加密隧道并验证连通...`,
-                      detail: '正在握手远端代理节点并配置全局 NRPT DNS 收口',
+                      detail: '正在握手远端代理节点并配置全局隧道 DNS 收口',
                     },
                   });
                 }
@@ -721,7 +746,7 @@ export const useAppStore = create<AppState>((set, get) => {
             totalSteps: 5,
             stageLabel: '严格隔离已就绪，正在同步实时连接...',
             detail: '即将自动执行三路出口收敛与纯净度综合体检',
-            steps: ENABLE_STEPS,
+            steps: enableSteps,
           },
         });
         const connections = await backend.getConnections();
@@ -736,7 +761,7 @@ export const useAppStore = create<AppState>((set, get) => {
         pushLog(
           warnMsg ? 'warn' : 'success',
           'guard-engine',
-          warnMsg ?? `严格隔离已激活（引擎：${selectedEngine}，先锁墙后接管 ng0）。`,
+          warnMsg ?? `严格隔离已激活（引擎：${selectedEngine}，先锁墙后接管 ${tunLabel}）。`,
         );
         void get().runDiagnostics();
       } catch (err) {
@@ -792,7 +817,7 @@ export const useAppStore = create<AppState>((set, get) => {
           step: 2,
           totalSteps: 3,
           stageLabel: '正在安全退出严格隔离并恢复网络...',
-          detail: '依次停止代理核心、清理专属路由、还原 DNS 后解除 WFP 防火墙',
+          detail: '依次停止代理核心、清理专属路由、还原 DNS 后解除内核防火墙',
           steps: DISABLE_STEPS,
         },
       });

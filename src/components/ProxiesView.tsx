@@ -246,9 +246,18 @@ export function ProxiesView({
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
               代理核心按开源协议作为外部独立子进程运行（至少安装 1 个即可启用隔离，推荐 Xray 或
               Mihomo）。点击下方「一键下载」自动获取官方核心，或手动将{' '}
-              <code className="font-mono">xray.exe</code> /{' '}
-              <code className="font-mono">mihomo.exe</code> 放入{' '}
-              <code className="font-mono break-all">{enginesDir || 'engines\\'}</code> 后点刷新。
+              <code className="font-mono">
+                {enginesDir.startsWith('/') ? 'xray' : 'xray.exe'}
+              </code>{' '}
+              /{' '}
+              <code className="font-mono">
+                {enginesDir.startsWith('/') ? 'mihomo' : 'mihomo.exe'}
+              </code>{' '}
+              放入{' '}
+              <code className="font-mono break-all">
+                {enginesDir || 'engines/'}
+              </code>{' '}
+              后点刷新。
             </div>
           )}
 

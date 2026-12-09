@@ -1,4 +1,6 @@
-use guard_protocol::{ApprovedEndpoint, LanPolicy, DEFAULT_DNS_LISTEN_IPV4, DEFAULT_TUN_NAME};
+use guard_protocol::{
+    ApprovedEndpoint, LanPolicy, DEFAULT_DNS_LISTEN_IPV4, DEFAULT_MACOS_TUN_NAME, DEFAULT_TUN_NAME,
+};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -35,8 +37,13 @@ pub struct FirewallPolicy {
 
 impl FirewallPolicy {
     pub fn deny_all(dialer_identity: DialerIdentity) -> Self {
+        let default_tun = if cfg!(target_os = "macos") {
+            DEFAULT_MACOS_TUN_NAME
+        } else {
+            DEFAULT_TUN_NAME
+        };
         Self {
-            tun_interface: DEFAULT_TUN_NAME.to_string(),
+            tun_interface: default_tun.to_string(),
             dns_listen_addr: DEFAULT_DNS_LISTEN_IPV4
                 .parse()
                 .expect("valid static DNS IPv4"),

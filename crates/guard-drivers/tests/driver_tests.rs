@@ -179,8 +179,16 @@ fn mihomo_supports_both_unified_socks_and_native_tun() {
 
 #[test]
 fn singbox_compiles_without_direct_outbound() {
+    let mut ws_node = sample_vless_node(false);
+    ws_node.transport = NodeTransport::HttpUpgrade;
+    ws_node.ws_opts = Some(guard_policy::WsOpts {
+        path: "/edge-up".into(),
+        host: Some("cdn.example.com".into()),
+    });
+    ws_node.tls.as_mut().unwrap().alpn = vec!["http/1.1".into()];
+
     let profile = IsolationProfile {
-        nodes: vec![sample_vless_node(true)],
+        nodes: vec![sample_vless_node(true), ws_node],
         custom_binary: None,
         uplink_mode: UplinkMode::AutoPhysical,
         bridges: vec![],
@@ -189,7 +197,19 @@ fn singbox_compiles_without_direct_outbound() {
     };
     let cfg = compile_singbox_config(&profile, &sample_ctx(CaptureMode::UnifiedTunSocks5)).unwrap();
     assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
+    assert_eq!(cfg["outbounds"][1]["transport"]["type"], "httpupgrade");
+    assert_eq!(cfg["outbounds"][1]["transport"]["path"], "/edge-up");
+    assert_eq!(cfg["outbounds"][1]["tls"]["alpn"][0], "http/1.1");
     assert!(!cfg.to_string().contains("\"direct\""));
+
+    let mihomo_cfg =
+        compile_mihomo_config(&profile, &sample_ctx(CaptureMode::UnifiedTunSocks5)).unwrap();
+    assert_eq!(mihomo_cfg["proxies"][1]["network"], "ws");
+    assert_eq!(
+        mihomo_cfg["proxies"][1]["ws-opts"]["v2ray-http-upgrade"],
+        true
+    );
+    assert_eq!(mihomo_cfg["proxies"][1]["alpn"][0], "http/1.1");
 }
 
 #[test]

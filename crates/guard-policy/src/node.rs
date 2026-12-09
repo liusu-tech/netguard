@@ -530,7 +530,9 @@ pub fn validate_interface_name(name: &str) -> Result<(), PolicyError> {
     if name.is_empty()
         || name.len() > 15
         || name == "lo"
+        || name == "lo0"
         || name == guard_protocol::DEFAULT_TUN_NAME
+        || name == guard_protocol::DEFAULT_MACOS_TUN_NAME
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))

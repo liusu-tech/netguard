@@ -6,7 +6,7 @@ use guard_policy::{validate_lan_policy, FirewallPolicy, IsolationProfile};
 use guard_protocol::{
     CaptureMode, CaptureState, DaemonResponse, EngineKind, ErrorCode, ExternalHandoverSpec,
     GuardState, LanPolicy, Phase, ProbeState, ProxyProbeResult, RemoteSessionWarning,
-    StatusSnapshot, DEFAULT_DNS_LISTEN_IPV4, DEFAULT_TUN_NAME,
+    StatusSnapshot, DEFAULT_DNS_LISTEN_IPV4,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -238,6 +238,7 @@ impl<P: Platform> GuardEngine<P> {
         engine: EngineKind,
         capture_mode: CaptureMode,
         profile: &IsolationProfile,
+        tun_interface: &str,
     ) -> Result<CoreLaunchSpec, EngineError> {
         let driver = driver_for(engine);
         if !driver.supports_capture_mode(capture_mode) {
@@ -268,7 +269,7 @@ impl<P: Platform> GuardEngine<P> {
             socks_username: user,
             socks_password: pass,
             capture_mode,
-            tun_interface: DEFAULT_TUN_NAME.to_string(),
+            tun_interface: tun_interface.to_string(),
             dns_listen_addr: DEFAULT_DNS_LISTEN_IPV4.to_string(),
             binary_override: self.binary_override.clone(),
             controller_port,
@@ -276,9 +277,11 @@ impl<P: Platform> GuardEngine<P> {
         };
         let cfg_path = self
             .runtime_dir
+            .join("core-cfg")
             .join(format!("core-{}-{port}.json", engine.as_str()));
+        let core_home = self.runtime_dir.join("core-home");
         driver
-            .render_launch_spec(profile, &ctx, &cfg_path, &self.runtime_dir)
+            .render_launch_spec(profile, &ctx, &cfg_path, &core_home)
             .map_err(|e| EngineError::new(ErrorCode::CoreValidationFailed, e.to_string()))
     }
 
@@ -294,11 +297,18 @@ impl<P: Platform> GuardEngine<P> {
         if let Some(cached) = self.op_cache.get(&operation_id) {
             return Ok(cached.clone());
         }
-        if !matches!(self.state.phase, Phase::Normal | Phase::Prepared) {
+        if !matches!(
+            self.state.phase,
+            Phase::Normal | Phase::Prepared | Phase::Faulted
+        ) {
             return Err(EngineError::new(
                 ErrorCode::InvalidTransition,
                 "当前已处于隔离流程，请先关闭恢复或使用热切换",
             ));
+        }
+        let was_faulted = self.state.phase == Phase::Faulted;
+        if self.op_cache.len() > 256 {
+            self.op_cache.clear();
         }
         profile
             .validate()
@@ -308,26 +318,40 @@ impl<P: Platform> GuardEngine<P> {
         let validated_lan = validate_lan_policy(&raw_lan)
             .map_err(|e| EngineError::new(ErrorCode::InvalidInput, e.to_string()))?;
 
+        let tun_interface = self.platform.tun_interface_name();
         // Validate driver config compilation early so bad engine/node pairs fail fast.
-        let spec = self.render_spec(engine, capture_mode, &profile)?;
+        let spec = self.render_spec(engine, capture_mode, &profile, &tun_interface)?;
         self.platform.validate_core_config(&spec)?;
 
         let (uplinks, bridges) = self
             .platform
             .detect_uplinks_and_bridges(&profile.uplink_mode, &profile.bridges)?;
-        // When an external proxy handover plan is provided, defer external TUN conflict check
+        // When a valid external proxy controller handover plan is provided, defer external TUN conflict check
         // until AFTER `arm` has locked the kernel firewall (eliminates the manual-toggle leak gap!).
-        if handover.is_none() {
-            self.platform.check_conflicts(&uplinks, &bridges, false)?;
+        let has_live_handover = handover.as_ref().is_some_and(|h| {
+            h.controller_addr
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        if !has_live_handover {
+            self.platform
+                .check_conflicts(&uplinks, &bridges, was_faulted)?;
         }
-        let snapshot = self.platform.snapshot_normal_network()?;
+        let snapshot = if was_faulted {
+            match self.state.network_snapshot.clone() {
+                Some(existing) => existing,
+                None => self.platform.snapshot_normal_network()?,
+            }
+        } else {
+            self.platform.snapshot_normal_network()?
+        };
         let (lan_subnets, remote_warnings) = self
             .platform
             .compute_lan_and_sessions(&uplinks, &validated_lan)?;
         let dialer_identity = self.platform.dialer_identity()?;
 
         let firewall_policy = FirewallPolicy {
-            tun_interface: DEFAULT_TUN_NAME.to_string(),
+            tun_interface,
             dns_listen_addr: DEFAULT_DNS_LISTEN_IPV4
                 .parse()
                 .expect("valid static DNS IPv4"),
@@ -356,9 +380,12 @@ impl<P: Platform> GuardEngine<P> {
             handover,
         });
         self.state.lan_policy = validated_lan;
-        self.state.phase = Phase::Prepared;
+        // Preserve `Phase::Faulted` (and its active Fail-Closed firewall + watchdog) until `arm` replaces it!
+        if !was_faulted {
+            self.state.phase = Phase::Prepared;
+            self.last_error = None;
+        }
         self.state.last_operation_id = Some(operation_id.clone());
-        self.last_error = None;
 
         let resp = DaemonResponse::Prepared {
             plan_id,
@@ -392,9 +419,12 @@ impl<P: Platform> GuardEngine<P> {
                 "缺少有效的预检计划，请先调用 prepare",
             ));
         };
+        let was_faulted = self.state.phase == Phase::Faulted;
         if plan.plan_id != plan_id || plan.created_at.elapsed() > PLAN_TTL {
             self.pending_plan = None;
-            self.state.phase = Phase::Normal;
+            if !was_faulted {
+                self.state.phase = Phase::Normal;
+            }
             return Err(EngineError::new(
                 ErrorCode::PlanExpired,
                 "预检计划已过期或编号不匹配，请重新 prepare",
@@ -416,12 +446,18 @@ impl<P: Platform> GuardEngine<P> {
         self.wal.save(&self.state)?;
 
         if let Err(err) = self.platform.apply_firewall(&plan.firewall_policy) {
-            // Firewall never applied; revert WAL back to Normal cleanly.
-            self.state.phase = Phase::Normal;
-            self.state.desired_isolated = false;
-            self.state.profile = None;
-            self.state.handover = None;
-            self.live_handover = None;
+            if was_faulted {
+                // Keep Fail-Closed lock active if recovering from `Faulted` failed!
+                self.state.phase = Phase::Faulted;
+                self.state.desired_isolated = true;
+            } else {
+                // Firewall never applied; revert WAL back to Normal cleanly.
+                self.state.phase = Phase::Normal;
+                self.state.desired_isolated = false;
+                self.state.profile = None;
+                self.state.handover = None;
+                self.live_handover = None;
+            }
             let _ = self.wal.save(&self.state);
             self.last_error = Some((err.code, err.message.clone()));
             return Err(err);
@@ -482,13 +518,33 @@ impl<P: Platform> GuardEngine<P> {
 
         let result = (|| -> Result<CoreLaunchSpec, EngineError> {
             // Zero-Leak Handover: kernel firewall is ALREADY armed; now cleanly release external TUN!
-            if let Some(handover) = self.live_handover.as_ref().or(self.state.handover.as_ref()) {
-                self.platform.yield_external_proxy(handover)?;
+            if let Some(handover) = self
+                .live_handover
+                .clone()
+                .or_else(|| self.state.handover.clone())
+            {
+                if handover
+                    .controller_addr
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    self.platform.yield_external_proxy(&handover)?;
+                    // Re-snapshot clean physical gateway & DNS now that the external TUN has torn down
+                    // and restored the host's genuine pre-VPN resolver/gateway settings.
+                    if let Ok(fresh_snap) = self.platform.snapshot_normal_network() {
+                        self.state.network_snapshot = Some(fresh_snap);
+                        let _ = self.wal.save(&self.state);
+                    }
+                }
                 self.platform
                     .check_conflicts(&policy.uplinks, &policy.bridges, false)?;
             }
-            let spec =
-                self.render_spec(self.state.active_engine, self.state.capture_mode, &profile)?;
+            let spec = self.render_spec(
+                self.state.active_engine,
+                self.state.capture_mode,
+                &profile,
+                &policy.tun_interface,
+            )?;
             self.platform.validate_core_config(&spec)?;
             self.platform.start_capture_and_core(&spec, &policy)?;
             self.platform.apply_routes(&policy)?;
@@ -572,7 +628,12 @@ impl<P: Platform> GuardEngine<P> {
             .clone()
             .ok_or_else(|| EngineError::new(ErrorCode::InternalError, "缺少当前运行核心描述"))?;
 
-        let new_spec = self.render_spec(new_engine, new_capture_mode, &new_profile)?;
+        let new_spec = self.render_spec(
+            new_engine,
+            new_capture_mode,
+            &new_profile,
+            &old_policy.tun_interface,
+        )?;
         self.platform.validate_core_config(&new_spec)?;
 
         // Phase A: Expand firewall allowlist to old_endpoints ∪ new_endpoints.
@@ -800,17 +861,22 @@ impl<P: Platform> GuardEngine<P> {
         }
         self.state.phase = Phase::Disabling;
         self.state.desired_isolated = false;
-        self.wal.save(&self.state)?;
+        let _ = self.wal.save(&self.state);
 
-        self.platform.stop_capture_and_core()?;
+        // Best-effort unconditional teardown: NEVER abort before `remove_firewall()` and WAL reset
+        // (e.g. if a USB NIC recorded in `network_snapshot` was unplugged during isolation).
+        let _ = self.platform.stop_capture_and_core();
         if let Some(policy) = &self.state.last_firewall_policy {
-            self.platform.remove_routes(policy)?;
+            let _ = self.platform.remove_routes(policy);
         }
-        self.platform.restore_dns()?;
+        let _ = self.platform.restore_dns();
         if let Some(snapshot) = &self.state.network_snapshot {
-            self.platform.restore_normal_network(snapshot)?;
+            let _ = self.platform.restore_normal_network(snapshot);
         }
-        self.platform.remove_firewall()?;
+        let fw_res = self.platform.remove_firewall();
+        if let Some(handover) = self.live_handover.as_ref().or(self.state.handover.as_ref()) {
+            let _ = self.platform.restore_external_proxy(handover);
+        }
 
         self.active_spec = None;
         self.active_since = None;
@@ -825,7 +891,8 @@ impl<P: Platform> GuardEngine<P> {
         self.state.last_firewall_policy = None;
         self.state.policy_version += 1;
         self.state.last_operation_id = Some(operation_id.clone());
-        self.wal.save(&self.state)?;
+        let _ = self.wal.save(&self.state);
+        fw_res?;
 
         let resp = DaemonResponse::Status(self.status());
         self.op_cache.insert(operation_id, resp.clone());

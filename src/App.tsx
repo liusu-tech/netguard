@@ -151,7 +151,11 @@ export function App() {
             {daemonStarting && (
               <div className="flex items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-700 dark:text-sky-300">
                 <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                <span>正在启动 NetGuard 便携后台守护进程（请在系统 UAC 弹窗中点击「是」授权）...</span>
+                <span>
+                  {deviceFp.osBrowser.startsWith('macOS')
+                    ? '正在启动 NetGuard 特权守护进程（请在系统管理员 / Touch ID 弹窗中确认授权）...'
+                    : '正在启动 NetGuard 便携后台守护进程（请在系统 UAC 弹窗中点击「是」授权）...'}
+                </span>
               </div>
             )}
 

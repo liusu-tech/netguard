@@ -24,7 +24,9 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 guard-platform-linux.workspace = true
-libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guard-platform-macos.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

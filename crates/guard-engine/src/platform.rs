@@ -3,7 +3,7 @@ use guard_drivers::CoreLaunchSpec;
 use guard_policy::{DialerIdentity, FirewallPolicy};
 use guard_protocol::{
     CapabilityMatrix, ConnectionsSnapshot, ExternalHandoverSpec, FirewallCounters, LanPolicy,
-    ProxyProbeResult, RemoteSessionWarning, UplinkMode,
+    ProxyProbeResult, RemoteSessionWarning, UplinkMode, DEFAULT_TUN_NAME,
 };
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,9 @@ pub struct NetworkSnapshot {
 /// Unified OS abstraction implemented by Linux, Windows, macOS, and FakePlatform.
 pub trait Platform: Send + Sync {
     fn capabilities(&self) -> CapabilityMatrix;
+    fn tun_interface_name(&self) -> String {
+        DEFAULT_TUN_NAME.to_string()
+    }
     fn dialer_identity(&self) -> Result<DialerIdentity, EngineError>;
     fn detect_uplinks_and_bridges(
         &self,

@@ -167,6 +167,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 
 > **代理核心说明**：为严格遵循开源许可证边界，发布包**绝不捆绑**任何第三方代理核心二进制。启动软件后，可在 **「代理与节点 -> 代理引擎选择」** 中点击 **「一键下载」** 自动安装官方核心，或手动将 `mihomo.exe` / `xray.exe` 放入受控 `engines/` 目录。
 
+### 构建 macOS 安装包（`.dmg` 镜像与 `.pkg` 安装器）
+
+```bash
+# 构建当前架构包（Apple Silicon arm64 或 Intel x64）
+bash ./scripts/package-macos.sh
+
+# 构建双架构通用包（Universal: arm64 + x86_64）
+bash ./scripts/package-macos.sh --universal
+```
+
+构建完成后产物位于 `release/` 目录：
+- `release/NetGuard_0.1.0_macos-<arch>.dmg` —— 拖拽式应用镜像（首次启动自动引导 Touch ID / 管理员授权部署 `LaunchDaemon`）
+- `release/NetGuard_0.1.0_macos-<arch>.pkg` —— 标准系统安装包（安装阶段自动配置 `_netguard` 沙箱账户与 `org.netguard.daemon` 服务）
+
 ### 离线应急网络恢复
 
 如遇意外断电或人为强杀系统服务导致机器处于内核 Fail-Closed 断网保护状态，可以管理员/root 权限运行独立恢复命令，一键回退全部内核防火墙规则、路由与 DNS 策略：

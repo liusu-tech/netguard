@@ -37,17 +37,22 @@ pub fn candidates_for_home(home: &Path) -> Vec<ClientCandidate> {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
 
-    // 优先根据传入的用户主目录推导 Windows Roaming 与 Local 目录，兼容 LocalSystem 服务态扫描桌面用户。
+    // 优先根据传入的用户主目录推导 Windows Roaming 与 Local 目录；仅在 Windows 平台合并进程级 APPDATA，防止 Unix 下破坏多用户隔离。
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut appdata_dirs = vec![home.join("AppData").join("Roaming")];
-    if let Some(env_ad) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        if !appdata_dirs.iter().any(|p| p == &env_ad) {
-            appdata_dirs.push(env_ad);
-        }
-    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut local_appdata_dirs = vec![home.join("AppData").join("Local")];
-    if let Some(env_la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        if !local_appdata_dirs.iter().any(|p| p == &env_la) {
-            local_appdata_dirs.push(env_la);
+    #[cfg(windows)]
+    {
+        if let Some(env_ad) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            if !appdata_dirs.iter().any(|p| p == &env_ad) {
+                appdata_dirs.push(env_ad);
+            }
+        }
+        if let Some(env_la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            if !local_appdata_dirs.iter().any(|p| p == &env_la) {
+                local_appdata_dirs.push(env_la);
+            }
         }
     }
 
@@ -116,7 +121,27 @@ pub fn candidates_for_home(home: &Path) -> Vec<ClientCandidate> {
             "Library/Application Support/clash-nyanpasu/clash-config.yaml",
         ),
         (ExternalClientKind::FlClash, ".config/flclash/config.yaml"),
+        (
+            ExternalClientKind::FlClash,
+            "Library/Application Support/com.follow.clash/config.yaml",
+        ),
+        (
+            ExternalClientKind::FlClash,
+            "Library/Application Support/com.follow/clash/config.yaml",
+        ),
+        (
+            ExternalClientKind::FlClash,
+            "Library/Application Support/FlClash/config.yaml",
+        ),
         (ExternalClientKind::ClashXMeta, ".config/clash/config.yaml"),
+        (
+            ExternalClientKind::ClashXMeta,
+            ".config/clash.meta/config.yaml",
+        ),
+        (
+            ExternalClientKind::ClashXMeta,
+            "Library/Application Support/com.metacubex.ClashX.meta/config.yaml",
+        ),
     ] {
         push_unique(
             &mut list,
@@ -176,35 +201,29 @@ pub fn candidates_for_home(home: &Path) -> Vec<ClientCandidate> {
         );
     }
     for ad in &appdata_dirs {
-        for (rel, fmt) in [
-            ("binConfigs\\config.json", ClientConfigFormat::XrayJson),
-            (
-                "binConfigs\\sing_box_config.json",
-                ClientConfigFormat::SingBoxJson,
-            ),
+        for (file, fmt) in [
+            ("config.json", ClientConfigFormat::XrayJson),
+            ("sing_box_config.json", ClientConfigFormat::SingBoxJson),
         ] {
             push_unique(
                 &mut list,
                 &mut seen,
                 ExternalClientKind::V2RayN,
-                ad.join("v2rayN").join(rel),
+                ad.join("v2rayN").join("binConfigs").join(file),
                 fmt,
             );
         }
     }
     for la in &local_appdata_dirs {
-        for (rel, fmt) in [
-            ("binConfigs\\config.json", ClientConfigFormat::XrayJson),
-            (
-                "binConfigs\\sing_box_config.json",
-                ClientConfigFormat::SingBoxJson,
-            ),
+        for (file, fmt) in [
+            ("config.json", ClientConfigFormat::XrayJson),
+            ("sing_box_config.json", ClientConfigFormat::SingBoxJson),
         ] {
             push_unique(
                 &mut list,
                 &mut seen,
                 ExternalClientKind::V2RayN,
-                la.join("v2rayN").join(rel),
+                la.join("v2rayN").join("binConfigs").join(file),
                 fmt,
             );
         }
@@ -227,6 +246,21 @@ pub fn candidates_for_home(home: &Path) -> Vec<ClientCandidate> {
         (
             ExternalClientKind::Hiddify,
             ".config/hiddify/current-config.json",
+            ClientConfigFormat::SingBoxJson,
+        ),
+        (
+            ExternalClientKind::Hiddify,
+            "Library/Application Support/app.hiddify.com/current-config.json",
+            ClientConfigFormat::SingBoxJson,
+        ),
+        (
+            ExternalClientKind::Hiddify,
+            "Library/Application Support/Hiddify/current-config.json",
+            ClientConfigFormat::SingBoxJson,
+        ),
+        (
+            ExternalClientKind::Hiddify,
+            "Library/Application Support/Karing/current-config.json",
             ClientConfigFormat::SingBoxJson,
         ),
     ] {
@@ -272,6 +306,22 @@ pub fn default_home_dirs() -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(entries) = std::fs::read_dir("/Users") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(name_lower.as_str(), "shared" | "guest") || name_lower.starts_with('.') {
+                continue;
+            }
+            if !dirs.contains(&p) {
                 dirs.push(p);
             }
         }

@@ -50,6 +50,78 @@ fn read_bounded_config(path: &Path) -> Result<String, DiscoveryError> {
 }
 
 /// Inspect a single Clash/Mihomo YAML config file and optionally query its local loopback controller.
+/// Resolve the live Clash / Clash Verge Rev controller endpoint, accounting for macOS/Linux
+/// `clash-verge-service` which overrides `-ext-ctl-unix` to `/var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`.
+pub fn resolve_effective_clash_controller(
+    configured: Option<String>,
+    config_path: Option<&Path>,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let mut trusted_uids = vec![0u32];
+        if let Some(p) = config_path {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if !trusted_uids.contains(&meta.uid()) {
+                    trusted_uids.push(meta.uid());
+                }
+            }
+        }
+        // SAFETY: Standard POSIX geteuid call.
+        let euid = unsafe { libc::geteuid() };
+        if !trusted_uids.contains(&euid) {
+            trusted_uids.push(euid);
+        }
+
+        let is_trusted_unix_socket = |sock_path: &Path| -> bool {
+            let Ok(meta) = std::fs::symlink_metadata(sock_path) else {
+                return false;
+            };
+            if !meta.file_type().is_socket() || !trusted_uids.contains(&meta.uid()) {
+                return false;
+            }
+            // Reject sockets placed inside world-writable directories (`/tmp`, `/var/tmp`) to prevent
+            // local unprivileged users from spoofing Clash controllers and harvesting Bearer tokens.
+            let lower = sock_path.to_string_lossy().to_ascii_lowercase();
+            !(lower.starts_with("/tmp/")
+                || lower.starts_with("/private/tmp/")
+                || lower.starts_with("/var/tmp/")
+                || lower.starts_with("/private/var/tmp/"))
+        };
+
+        if let Some(ref ctrl) = configured {
+            if let Some(unix_path) = ctrl.strip_prefix("unix://") {
+                if is_trusted_unix_socket(Path::new(unix_path)) {
+                    return configured;
+                }
+            } else if !ctrl.starts_with('/') {
+                return configured;
+            } else if is_trusted_unix_socket(Path::new(ctrl)) {
+                return Some(format!("unix://{ctrl}"));
+            }
+        }
+
+        for &uid in &trusted_uids {
+            if uid == 0 {
+                continue;
+            }
+            let candidates = [
+                format!("/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock"),
+                format!("/run/clash-verge-service/users/{uid}/verge-mihomo.sock"),
+            ];
+            for cand in candidates {
+                if is_trusted_unix_socket(Path::new(&cand)) {
+                    return Some(format!("unix://{cand}"));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_path;
+
+    configured
+}
+
 pub async fn inspect_clash_file(
     kind: ExternalClientKind,
     path: &Path,
@@ -71,32 +143,34 @@ pub async fn inspect_clash_file(
         .and_then(YamlValue::as_bool)
         .unwrap_or(false);
 
-    let controller_raw = doc
-        .get("external-controller")
-        .and_then(YamlValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            doc.get("external-controller-unix")
-                .and_then(YamlValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|p| {
-                    if p.starts_with("unix://") {
-                        p.to_string()
-                    } else {
-                        format!("unix://{p}")
-                    }
-                })
-        })
-        .or_else(|| {
-            doc.get("external-controller-pipe")
-                .and_then(YamlValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        });
+    let controller_raw = resolve_effective_clash_controller(
+        doc.get("external-controller")
+            .and_then(YamlValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                doc.get("external-controller-unix")
+                    .and_then(YamlValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| {
+                        if p.starts_with("unix://") {
+                            p.to_string()
+                        } else {
+                            format!("unix://{p}")
+                        }
+                    })
+            })
+            .or_else(|| {
+                doc.get("external-controller-pipe")
+                    .and_then(YamlValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            }),
+        Some(path),
+    );
     let secret = doc
         .get("secret")
         .and_then(YamlValue::as_str)
@@ -627,6 +701,32 @@ pub async fn discover_local_clients(home_dirs: &[PathBuf]) -> Vec<DiscoveredClie
                 }
                 if proc_running && !client.display_name.contains("运行中") {
                     client.display_name = format!("{}（运行中）", client.display_name);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut is_live = client.can_auto_handover;
+                if !is_live {
+                    if let Some(port) = client.local_socks_port {
+                        let sock_addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                        if tokio::time::timeout(
+                            std::time::Duration::from_millis(60),
+                            tokio::net::TcpStream::connect(sock_addr),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        {
+                            is_live = true;
+                        }
+                    }
+                }
+                if is_live {
+                    if !client.display_name.contains("运行中") {
+                        client.display_name = format!("{}（运行中）", client.display_name);
+                    }
+                } else {
+                    // Static `tun.enable: true` in an offline YAML file must not pretend TUN is currently active.
+                    client.tun_currently_enabled = false;
                 }
             }
             found.push(client);

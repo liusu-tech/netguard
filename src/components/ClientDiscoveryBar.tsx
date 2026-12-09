@@ -127,7 +127,7 @@ export function ClientDiscoveryBar({
 
       {visibleClients.length === 0 ? (
         <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-xs text-[var(--fg-muted)]">
-          未自动扫描到运行中的 FlClash / Clash Verge / Mihomo Party / v2rayN / Nekoray 配置，可使用上方「从剪贴板导入」或「手动导入链接 / 配置」。
+          未自动扫描到运行中的 Clash Verge / FlClash / Mihomo Party / ClashX Meta / v2rayN / Nekoray 配置，可使用上方「从剪贴板导入」或「手动导入链接 / 配置」。
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

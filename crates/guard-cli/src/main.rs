@@ -130,7 +130,7 @@ enum Commands {
     },
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn is_read_only_req(req: &DaemonRequest) -> bool {
     matches!(
         req,
@@ -142,11 +142,57 @@ fn is_read_only_req(req: &DaemonRequest) -> bool {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_socket_path(configured: &std::path::Path, req: &DaemonRequest) -> PathBuf {
+    if configured.as_os_str() != "/run/netguard/daemon.sock" {
+        return configured.to_path_buf();
+    }
+    let base = std::path::Path::new("/var/run/netguard");
+    let preferred = if is_read_only_req(req) {
+        base.join("read.sock")
+    } else {
+        base.join("admin.sock")
+    };
+    if preferred.exists() {
+        preferred
+    } else {
+        base.join("daemon.sock")
+    }
+}
+
 #[cfg(unix)]
-async fn rpc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse> {
-    let stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("无法连接守护进程套接字 {}", socket.display()))?;
+async fn rpc(socket: &std::path::Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    #[cfg(target_os = "macos")]
+    let target_sock = resolve_macos_socket_path(socket, req);
+    #[cfg(not(target_os = "macos"))]
+    let target_sock = socket.to_path_buf();
+
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::UnixStream::connect(&target_sock),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("连接守护进程套接字超时: {}", target_sock.display()))?
+    .with_context(|| format!("无法连接守护进程套接字 {}", target_sock.display()))?;
+
+    // Verify connected Unix socket peer is owned by root (`uid == 0`) via kernel `LOCAL_PEERCRED` / `SO_PEERCRED`
+    // (covers `/private/var/run/...` symlinks and custom `--socket` paths with zero TOCTOU).
+    let allow_unpriv = std::env::var("NETGUARD_ALLOW_UNPRIVILEGED_DAEMON")
+        .ok()
+        .is_some_and(|v| v == "1");
+    if !allow_unpriv {
+        let cred = stream
+            .peer_cred()
+            .context("无法读取守护进程 Unix 套接字对端身份")?;
+        if cred.uid() != 0 {
+            bail!(
+                "安全拦截：守护进程套接字 {} 由非特权进程 (uid={}) 监听，拒绝传输任何敏感配置",
+                target_sock.display(),
+                cred.uid()
+            );
+        }
+    }
+
     let (reader, mut writer) = stream.into_split();
     let payload = format!("{}\n", serde_json::to_string(req)?);
     writer.write_all(payload.as_bytes()).await?;
@@ -156,26 +202,157 @@ async fn rpc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse> {
     Ok(resp)
 }
 
-#[cfg(windows)]
 fn scrub_and_remove_file(path: &std::path::Path) {
     use std::io::Write;
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.is_file() {
-            let len = usize::try_from(meta.len().min(4 * 1024 * 1024)).unwrap_or(0);
-            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
-                if len > 0 {
-                    let _ = f.write_all(&vec![0u8; len]);
-                }
-                let _ = f.sync_all();
-            }
-            let _ = fs::remove_file(path);
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_file() {
+        let len = usize::try_from(meta.len().clamp(4096, 4 * 1024 * 1024)).unwrap_or(4096);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
+        if let Ok(mut f) = opts.open(path) {
+            let _ = f.write_all(&vec![0u8; len]);
+            let _ = f.sync_all();
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn write_ipc_response_file(output: &std::path::Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        if let Ok(existing) = fs::symlink_metadata(output) {
+            if existing.file_type().is_symlink() {
+                bail!(
+                    "安全拦截：IPC 响应路径为符号链接，拒绝写入: {}",
+                    output.display()
+                );
+            }
+        }
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(output)
+            .with_context(|| {
+                format!(
+                    "无法安全打开 IPC 响应文件（拒绝跟随符号链接） {}",
+                    output.display()
+                )
+            })?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+
+        // SAFETY: `fchmod` and `fchown` operate strictly on the open `RawFd` (zero symlink TOCTOU!).
+        unsafe {
+            let _ = libc::fchmod(f.as_raw_fd(), 0o600);
+        }
+        if let Some(parent) = output.parent() {
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if pmeta.file_type().is_dir() {
+                    unsafe {
+                        let _ = libc::fchown(f.as_raw_fd(), pmeta.uid(), pmeta.gid());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(output, content)
+            .with_context(|| format!("无法写入 IPC 响应文件 {}", output.display()))?;
+        Ok(())
     }
 }
 
-#[cfg(not(windows))]
-fn scrub_and_remove_file(path: &std::path::Path) {
-    let _ = fs::remove_file(path);
+#[cfg(target_os = "macos")]
+fn ensure_macos_netguard_user() -> Result<()> {
+    let c_name = std::ffi::CString::new("_netguard").unwrap();
+    // SAFETY: Standard POSIX getpwnam check.
+    if unsafe { !libc::getpwnam(c_name.as_ptr()).is_null() } {
+        return Ok(());
+    }
+
+    let mut chosen_id = None;
+    for candidate in (400..500u32).chain(300..400u32) {
+        // SAFETY: Standard POSIX getpwuid / getgrgid checks for an unused system ID.
+        let uid_free = unsafe { libc::getpwuid(candidate).is_null() };
+        let gid_free = unsafe { libc::getgrgid(candidate).is_null() };
+        if uid_free && gid_free {
+            chosen_id = Some(candidate);
+            break;
+        }
+    }
+    let Some(id) = chosen_id else {
+        bail!("未能在 macOS 300..499 范围内分配空闲的系统沙箱账户 UID/GID (_netguard)");
+    };
+    let id_str = id.to_string();
+    let dscl = "/usr/bin/dscl";
+    for args in [
+        vec![".", "-create", "/Groups/_netguard"],
+        vec![
+            ".",
+            "-create",
+            "/Groups/_netguard",
+            "PrimaryGroupID",
+            &id_str,
+        ],
+        vec![".", "-create", "/Groups/_netguard", "Password", "*"],
+        vec![".", "-create", "/Users/_netguard"],
+        vec![".", "-create", "/Users/_netguard", "UniqueID", &id_str],
+        vec![
+            ".",
+            "-create",
+            "/Users/_netguard",
+            "PrimaryGroupID",
+            &id_str,
+        ],
+        vec![
+            ".",
+            "-create",
+            "/Users/_netguard",
+            "UserShell",
+            "/usr/bin/false",
+        ],
+        vec![
+            ".",
+            "-create",
+            "/Users/_netguard",
+            "NFSHomeDirectory",
+            "/var/empty",
+        ],
+        vec![
+            ".",
+            "-create",
+            "/Users/_netguard",
+            "RealName",
+            "NetGuard Core Sandbox",
+        ],
+        vec![".", "-create", "/Users/_netguard", "IsHidden", "1"],
+        vec![".", "-create", "/Users/_netguard", "Password", "*"],
+    ] {
+        let status = std::process::Command::new(dscl)
+            .args(&args)
+            .status()
+            .context("调用 /usr/bin/dscl 创建 _netguard 沙箱用户失败")?;
+        if !status.success() {
+            bail!("dscl 创建 _netguard 系统账户失败: {:?}", args);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -482,7 +659,7 @@ async fn main() -> Result<()> {
         }
         Commands::Disable { emergency } => {
             if emergency {
-                match rpc(
+                let offline_reason = match rpc(
                     &cli.socket,
                     &DaemonRequest::EmergencyDisable {
                         operation_id: Uuid::new_v4().to_string(),
@@ -490,79 +667,120 @@ async fn main() -> Result<()> {
                 )
                 .await
                 {
-                    Ok(resp) => {
+                    Ok(resp @ DaemonResponse::Status(_)) => {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
                         return Ok(());
                     }
-                    Err(err) => {
-                        #[cfg(windows)]
-                        {
-                            eprintln!(
-                                "无法连接 NetGuardService ({err})，切换至离线应急模式直接卸载 WFP 规则与路由..."
-                            );
-                            guard_platform_windows::wfp_win32::remove_wfp_rules(
-                                guard_platform_windows::NETGUARD_WFP_PROVIDER_GUID,
-                                guard_platform_windows::NETGUARD_WFP_SUBLAYER_GUID,
-                            )
-                            .map_err(|e| {
-                                anyhow::anyhow!("离线清理 WFP 失败（请以管理员权限执行）: {e}")
-                            })?;
-                            let sys32 = std::env::var("SystemRoot")
-                                .map(|r| PathBuf::from(r).join("System32"))
-                                .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
-                            for prefix in [
-                                "0.0.0.0/2",
-                                "64.0.0.0/2",
-                                "128.0.0.0/2",
-                                "192.0.0.0/2",
-                                "198.19.0.0/17",
-                                "198.18.0.2/32",
-                                "172.19.0.2/32",
-                                "198.18.0.0/16",
-                                "172.19.0.0/16",
-                            ] {
-                                let _ = std::process::Command::new(sys32.join("netsh.exe"))
-                                    .args([
-                                        "interface",
-                                        "ipv4",
-                                        "delete",
-                                        "route",
-                                        prefix,
-                                        "interface=ng0",
-                                        "nexthop=198.19.247.2",
-                                        "store=active",
-                                    ])
-                                    .status();
-                            }
-                            for (net, mask) in [
-                                ("0.0.0.0", "192.0.0.0"),
-                                ("64.0.0.0", "192.0.0.0"),
-                                ("128.0.0.0", "192.0.0.0"),
-                                ("192.0.0.0", "192.0.0.0"),
-                                ("198.19.0.0", "255.255.128.0"),
-                                ("198.18.0.2", "255.255.255.255"),
-                                ("172.19.0.2", "255.255.255.255"),
-                                ("198.18.0.0", "255.255.0.0"),
-                                ("172.19.0.0", "255.255.0.0"),
-                            ] {
-                                let _ = std::process::Command::new(sys32.join("route.exe"))
-                                    .args(["DELETE", net, "MASK", mask, "198.19.247.2"])
-                                    .status();
-                            }
-                            let _ = guard_platform_windows::nrpt_win32::remove_nrpt_dns_rule();
-                            let _ = std::process::Command::new(sys32.join("ipconfig.exe"))
-                                .arg("/flushdns")
-                                .status();
-                            guard_platform_windows::WindowsPlatform::rebind_external_monitors_after_teardown(
-                                None, None,
-                            );
-                            println!("离线应急恢复完成：已清除 NetGuard WFP 防火墙、NRPT DNS 策略、分裂路由并唤醒外部网络接口。");
-                            return Ok(());
-                        }
-                        #[cfg(not(windows))]
-                        return Err(err);
+                    Ok(DaemonResponse::Error { message, .. }) => {
+                        format!("守护进程在线但应急卸载返回错误: {message}")
                     }
+                    Ok(_) => "守护进程返回非预期响应".to_string(),
+                    Err(err) => err.to_string(),
+                };
+
+                #[cfg(windows)]
+                {
+                    eprintln!(
+                        "无法经由 NetGuardService 完成应急恢复 ({offline_reason})，切换至离线应急模式直接卸载 WFP 规则与路由..."
+                    );
+                    guard_platform_windows::wfp_win32::remove_wfp_rules(
+                        guard_platform_windows::NETGUARD_WFP_PROVIDER_GUID,
+                        guard_platform_windows::NETGUARD_WFP_SUBLAYER_GUID,
+                    )
+                    .map_err(|e| anyhow::anyhow!("离线清理 WFP 失败（请以管理员权限执行）: {e}"))?;
+                    let sys32 = std::env::var("SystemRoot")
+                        .map(|r| PathBuf::from(r).join("System32"))
+                        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
+                    for prefix in [
+                        "0.0.0.0/2",
+                        "64.0.0.0/2",
+                        "128.0.0.0/2",
+                        "192.0.0.0/2",
+                        "198.19.0.0/17",
+                        "198.18.0.2/32",
+                        "172.19.0.2/32",
+                        "198.18.0.0/16",
+                        "172.19.0.0/16",
+                    ] {
+                        let _ = std::process::Command::new(sys32.join("netsh.exe"))
+                            .args([
+                                "interface",
+                                "ipv4",
+                                "delete",
+                                "route",
+                                prefix,
+                                "interface=ng0",
+                                "nexthop=198.19.247.2",
+                                "store=active",
+                            ])
+                            .status();
+                    }
+                    for (net, mask) in [
+                        ("0.0.0.0", "192.0.0.0"),
+                        ("64.0.0.0", "192.0.0.0"),
+                        ("128.0.0.0", "192.0.0.0"),
+                        ("192.0.0.0", "192.0.0.0"),
+                        ("198.19.0.0", "255.255.128.0"),
+                        ("198.18.0.2", "255.255.255.255"),
+                        ("172.19.0.2", "255.255.255.255"),
+                        ("198.18.0.0", "255.255.0.0"),
+                        ("172.19.0.0", "255.255.0.0"),
+                    ] {
+                        let _ = std::process::Command::new(sys32.join("route.exe"))
+                            .args(["DELETE", net, "MASK", mask, "198.19.247.2"])
+                            .status();
+                    }
+                    let _ = guard_platform_windows::nrpt_win32::remove_nrpt_dns_rule();
+                    let _ = std::process::Command::new(sys32.join("ipconfig.exe"))
+                        .arg("/flushdns")
+                        .status();
+                    let _ = fs::remove_file(r"C:\ProgramData\NetGuard\state\wal_state.json");
+                    guard_platform_windows::WindowsPlatform::rebind_external_monitors_after_teardown(
+                        None, None,
+                    );
+                    println!("离线应急恢复完成：已清除 NetGuard WFP 防火墙、NRPT DNS 策略、分裂路由并重置 WAL 状态。");
+                    return Ok(());
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    eprintln!(
+                        "无法经由 macOS netguardd 完成应急恢复 ({offline_reason})，切换至离线应急模式直接卸载 PF 子锚点、路由与 DNS 策略..."
+                    );
+                    guard_platform_macos::emergency_cleanup_offline(
+                        std::path::Path::new("/Library/Application Support/NetGuard/state"),
+                        std::path::Path::new("/var/run/netguard"),
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!("macOS 离线应急恢复失败（请使用 sudo 执行）: {e}")
+                    })?;
+                    println!("离线应急恢复完成：已清空 NetGuard PF 子锚点、释放引用计数、卸载 /2 与 /32 路由、重置 WAL 并还原 DNS/系统代理。");
+                    return Ok(());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    eprintln!(
+                        "无法经由 Linux netguardd 完成应急恢复 ({offline_reason})，切换至离线应急模式直接卸载 nftables 表与策略路由..."
+                    );
+                    let _ = std::process::Command::new("/usr/sbin/nft")
+                        .args(["delete", "table", "inet", "netguard"])
+                        .status();
+                    while std::process::Command::new("/usr/sbin/ip")
+                        .args(["-4", "rule", "del", "lookup", "51820"])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {}
+                    let _ = std::process::Command::new("/usr/sbin/ip")
+                        .args(["-4", "route", "flush", "table", "51820"])
+                        .status();
+                    let _ = std::process::Command::new("/usr/sbin/ip")
+                        .args(["link", "delete", "dev", "ng0"])
+                        .status();
+                    let _ = fs::remove_file("/etc/netguard/wal_state.json");
+                    println!("Linux 离线应急恢复完成：已删除 nftables inet netguard 表、策略路由与 WAL 状态。");
+                    return Ok(());
+                }
+                #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+                bail!("{offline_reason}");
             }
             let DaemonResponse::Status(st) = rpc(&cli.socket, &DaemonRequest::Status {}).await?
             else {
@@ -612,8 +830,7 @@ async fn main() -> Result<()> {
             let req: DaemonRequest =
                 serde_json::from_str(raw.trim()).context("非法的 DaemonRequest JSON")?;
             let resp = rpc(&cli.socket, &req).await?;
-            fs::write(&output, serde_json::to_string(&resp)?)
-                .with_context(|| format!("无法写入 IPC 响应文件 {}", output.display()))?;
+            write_ipc_response_file(&output, &serde_json::to_string(&resp)?)?;
         }
         Commands::RpcFlowFile { input, output } => {
             let raw = fs::read_to_string(&input)
@@ -698,8 +915,7 @@ async fn main() -> Result<()> {
                 }
                 other => bail!("不支持的提权流程类型: {other}"),
             };
-            fs::write(&output, serde_json::to_string(&final_resp)?)
-                .with_context(|| format!("无法写入流程响应文件 {}", output.display()))?;
+            write_ipc_response_file(&output, &serde_json::to_string(&final_resp)?)?;
         }
         Commands::EnsureDaemon {
             daemon_exe,
@@ -757,10 +973,209 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("无法后台拉起 {}", daemon_exe.display()))?;
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                if !daemon_exe.is_file() {
+                    bail!("指定的 netguardd 不存在: {}", daemon_exe.display());
+                }
+                if daemon_exe
+                    .parent()
+                    .is_some_and(guard_drivers::is_untrusted_engine_dir)
+                {
+                    bail!(
+                        "拒绝从不受信任的临时或下载目录部署守护进程，请先将 NetGuard.app 移入 /Applications 目录后再启动"
+                    );
+                }
+
+                ensure_macos_netguard_user()?;
+
+                let helper_dir = PathBuf::from("/Library/PrivilegedHelperTools");
+                let app_support_dir = PathBuf::from("/Library/Application Support/NetGuard");
+                let state_dir = app_support_dir.join("state");
+                let engines_dir = app_support_dir.join("engines");
+                let run_dir = PathBuf::from("/var/run/netguard");
+                let bin_dir = PathBuf::from("/usr/local/bin");
+                let logs_dir = PathBuf::from("/Library/Logs");
+
+                let bin_dir_preexisted = bin_dir.is_dir();
+                for (dir, mode, set_owner_root) in [
+                    (&helper_dir, 0o755, false),
+                    (&app_support_dir, 0o755, true),
+                    (&state_dir, 0o700, true),
+                    (&engines_dir, 0o755, true),
+                    (&run_dir, 0o755, true),
+                    (&logs_dir, 0o755, false),
+                ] {
+                    fs::create_dir_all(dir)?;
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+                    if set_owner_root {
+                        if let Ok(c_dir) = std::ffi::CString::new(dir.to_string_lossy().as_bytes())
+                        {
+                            unsafe {
+                                let _ = libc::chown(c_dir.as_ptr(), 0, 0);
+                            }
+                        }
+                    }
+                }
+                if !bin_dir_preexisted {
+                    fs::create_dir_all(&bin_dir)?;
+                    let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755));
+                }
+
+                for legacy_file in ["wal_state.json", "mac_network_snapshot.json", "pf_token"] {
+                    let old_p = app_support_dir.join(legacy_file);
+                    let new_p = state_dir.join(legacy_file);
+                    if old_p.is_file() && !new_p.exists() {
+                        let _ = fs::rename(&old_p, &new_p);
+                    }
+                }
+
+                let log_file = logs_dir.join("netguardd.log");
+                if let Ok(f) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_file)
+                {
+                    use std::os::unix::io::AsRawFd;
+                    unsafe {
+                        let _ = libc::fchmod(f.as_raw_fd(), 0o600);
+                        let _ = libc::fchown(f.as_raw_fd(), 0, 0);
+                    }
+                }
+
+                let installed_daemon = helper_dir.join("netguardd");
+                if daemon_exe != installed_daemon {
+                    let tmp_d = helper_dir.join("netguardd.tmp");
+                    fs::copy(&daemon_exe, &tmp_d)?;
+                    fs::set_permissions(&tmp_d, fs::Permissions::from_mode(0o755))?;
+                    if let Ok(c_tmp) = std::ffi::CString::new(tmp_d.to_string_lossy().as_bytes()) {
+                        unsafe {
+                            let _ = libc::chown(c_tmp.as_ptr(), 0, 0);
+                        }
+                    }
+                    fs::rename(&tmp_d, &installed_daemon)?;
+                    let _ = std::process::Command::new("/usr/bin/xattr")
+                        .args(["-d", "com.apple.quarantine"])
+                        .arg(&installed_daemon)
+                        .status();
+                }
+
+                if let Ok(self_exe) = std::env::current_exe() {
+                    let installed_ctl = bin_dir.join("netguard-ctl");
+                    if self_exe != installed_ctl {
+                        let tmp_c = bin_dir.join("netguard-ctl.tmp");
+                        if fs::copy(&self_exe, &tmp_c).is_ok() {
+                            let _ = fs::set_permissions(&tmp_c, fs::Permissions::from_mode(0o755));
+                            if let Ok(c_tmp) =
+                                std::ffi::CString::new(tmp_c.to_string_lossy().as_bytes())
+                            {
+                                unsafe {
+                                    let _ = libc::chown(c_tmp.as_ptr(), 0, 0);
+                                }
+                            }
+                            let _ = fs::rename(&tmp_c, &installed_ctl);
+                            let _ = std::process::Command::new("/usr/bin/xattr")
+                                .args(["-d", "com.apple.quarantine"])
+                                .arg(&installed_ctl)
+                                .status();
+                        }
+                    }
+                }
+
+                let plist_path = PathBuf::from("/Library/LaunchDaemons/org.netguard.daemon.plist");
+                let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.netguard.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/netguardd</string>
+        <string>serve</string>
+        <string>--socket</string>
+        <string>/var/run/netguard/daemon.sock</string>
+        <string>--state-dir</string>
+        <string>/Library/Application Support/NetGuard/state</string>
+        <string>--runtime-dir</string>
+        <string>/var/run/netguard</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/netguardd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/netguardd.log</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+"#;
+                fs::write(&plist_path, plist_xml)?;
+                fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644))?;
+                if let Ok(c_plist) = std::ffi::CString::new(plist_path.to_string_lossy().as_bytes())
+                {
+                    unsafe {
+                        let _ = libc::chown(c_plist.as_ptr(), 0, 0);
+                    }
+                }
+
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", "system/org.netguard.daemon"])
+                    .status();
+                let _ = std::process::Command::new("/usr/bin/killall")
+                    .arg("netguardd")
+                    .status();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+
+                let boot_ok = std::process::Command::new("/bin/launchctl")
+                    .args(["bootstrap", "system"])
+                    .arg(&plist_path)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if boot_ok {
+                    let _ = std::process::Command::new("/bin/launchctl")
+                        .args(["kickstart", "-k", "system/org.netguard.daemon"])
+                        .status();
+                } else if !service {
+                    std::process::Command::new(&installed_daemon)
+                        .args([
+                            "serve",
+                            "--socket",
+                            "/var/run/netguard/daemon.sock",
+                            "--state-dir",
+                            "/Library/Application Support/NetGuard/state",
+                            "--runtime-dir",
+                            "/var/run/netguard",
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .context("无法拉起 macOS netguardd 守护进程")?;
+                } else {
+                    bail!("通过 launchctl bootstrap 启动 org.netguard.daemon 失败");
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (daemon_exe, service);
-                bail!("ensure-daemon 仅用于 Windows 平台");
+                bail!("ensure-daemon 仅用于 Windows 与 macOS 平台");
             }
         }
         Commands::InstallEngine { engine, source } => {
@@ -841,10 +1256,92 @@ async fn main() -> Result<()> {
                 let _ = fs::remove_file(&final_dest);
                 fs::rename(&tmp_dest, &final_dest)?;
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                use std::os::unix::io::AsRawFd;
+
+                let kind: EngineKind = engine.into();
+                let target_name = match kind {
+                    EngineKind::Xray => "xray",
+                    EngineKind::V2Ray => "v2ray",
+                    EngineKind::Mihomo => "mihomo",
+                    EngineKind::SingBox => "sing-box",
+                    EngineKind::CustomBinary => bail!("不支持安装 CustomBinary"),
+                };
+                // Open `source` ONCE with `O_NOFOLLOW` and stream directly from the same file descriptor
+                // to eliminate any symlink or file-swap TOCTOU window!
+                let mut src_file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&source)
+                    .with_context(|| {
+                        format!(
+                            "无法安全打开待安装核心二进制（拒绝跟随符号链接） {}",
+                            source.display()
+                        )
+                    })?;
+                let meta = src_file.metadata()?;
+                if !meta.file_type().is_file()
+                    || !(64 * 1024..=200 * 1024 * 1024).contains(&meta.len())
+                {
+                    bail!("待安装的核心二进制大小或文件类型异常");
+                }
+                let mut magic = [0u8; 4];
+                src_file.read_exact(&mut magic)?;
+                let is_macho = matches!(
+                    magic,
+                    [0xCF, 0xFA, 0xED, 0xFE]
+                        | [0xFE, 0xED, 0xFA, 0xCF]
+                        | [0xCA, 0xFE, 0xBA, 0xBE]
+                        | [0xBE, 0xBA, 0xFE, 0xCA]
+                );
+                if !is_macho {
+                    bail!("待安装文件不是有效的 macOS Mach-O / Universal 可执行文件");
+                }
+                src_file.seek(SeekFrom::Start(0))?;
+
+                let app_support_dir = PathBuf::from("/Library/Application Support/NetGuard");
+                let dest_dir = app_support_dir.join("engines");
+                fs::create_dir_all(&dest_dir)?;
+                fs::set_permissions(&app_support_dir, fs::Permissions::from_mode(0o755))?;
+                fs::set_permissions(&dest_dir, fs::Permissions::from_mode(0o755))?;
+                for dir in [&app_support_dir, &dest_dir] {
+                    if let Ok(c_dir) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) {
+                        unsafe {
+                            let _ = libc::chown(c_dir.as_ptr(), 0, 0);
+                        }
+                    }
+                }
+
+                let tmp_dest = dest_dir.join(format!("{target_name}.{}.tmp", std::process::id()));
+                let final_dest = dest_dir.join(target_name);
+                let _ = fs::remove_file(&tmp_dest);
+                let mut dst_file = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .mode(0o755)
+                    .open(&tmp_dest)?;
+                std::io::copy(&mut src_file, &mut dst_file)?;
+                dst_file.sync_all()?;
+                unsafe {
+                    let _ = libc::fchmod(dst_file.as_raw_fd(), 0o755);
+                    let _ = libc::fchown(dst_file.as_raw_fd(), 0, 0);
+                }
+                drop(dst_file);
+
+                let _ = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-d", "com.apple.quarantine"])
+                    .arg(&tmp_dest)
+                    .status();
+                fs::rename(&tmp_dest, &final_dest)?;
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (engine, source);
-                bail!("install-engine 仅用于 Windows 平台");
+                bail!("install-engine 仅用于 Windows 与 macOS 平台");
             }
         }
     }

@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::debug;
 
-pub const TUN_MTU: usize = 1500;
+pub const TUN_MTU: usize = 1400;
 /// 每个透明代理 TCP 会话的收发滑动窗口缓冲区（256 KiB），保障跨洋高延迟链路的满速吞吐。
 const TCP_SOCKET_BUF_BYTES: usize = 262_144;
 /// 单个 TCP 流在 smoltcp 与 SOCKS5 协程之间的异步块队列深度。

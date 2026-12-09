@@ -17,13 +17,17 @@ function detectWebGlRenderer(): string {
       (canvas.getContext('webgl') as WebGLRenderingContext | null) ??
       (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
     if (!gl) return '未启用 / 软渲染';
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    if (ext) {
-      const renderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
-      if (typeof renderer === 'string' && renderer.trim()) return renderer.trim();
+    try {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) {
+        const renderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+        if (typeof renderer === 'string' && renderer.trim()) return renderer.trim();
+      }
+      const basic = gl.getParameter(gl.RENDERER);
+      return typeof basic === 'string' && basic.trim() ? basic.trim() : 'WebGL 可用';
+    } finally {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
     }
-    const basic = gl.getParameter(gl.RENDERER);
-    return typeof basic === 'string' && basic.trim() ? basic.trim() : 'WebGL 可用';
   } catch {
     return '受隐私保护';
   }
@@ -143,7 +147,9 @@ export async function probeLocalWebRtcCandidates(): Promise<string[]> {
           return;
         }
         const m = /(\d{1,3}(?:\.\d{1,3}){3})/.exec(evt.candidate.candidate);
-        if (m) found.add(m[1]);
+        if (m && m[1] !== '0.0.0.0' && !m[1].startsWith('127.')) {
+          found.add(m[1]);
+        }
       };
       void pc
         .createOffer()

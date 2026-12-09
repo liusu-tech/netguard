@@ -30,12 +30,23 @@ fn guard_slot() -> &'static Mutex<Option<watch::Sender<bool>>> {
 
 /// 生成在文档首行 JS 执行前注入的防区域指纹脚本（当目标区域非中文区时屏蔽中文字体枚举与中文语音包暴露）。
 pub fn build_anti_correlation_init_script(locale: &str) -> String {
-    let is_chinese_locale = locale.trim().to_ascii_lowercase().starts_with("zh");
+    let trimmed_locale = locale.trim();
+    let is_chinese_locale = trimmed_locale.to_ascii_lowercase().starts_with("zh");
     if is_chinese_locale {
         return String::new();
     }
+    let safe_lang: String = trimmed_locale
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let effective_lang = if safe_lang.is_empty() {
+        "en-US".to_string()
+    } else {
+        safe_lang
+    };
+    let primary_subtag = effective_lang.split('-').next().unwrap_or("en").to_string();
 
-    r#"(() => {
+    let template = r#"(() => {
   'use strict';
   if (Object.prototype.hasOwnProperty.call(globalThis, '__ngRegionShieldInstalled')) return;
   Object.defineProperty(globalThis, '__ngRegionShieldInstalled', {
@@ -69,6 +80,25 @@ pub fn build_anti_correlation_init_script(locale: &str) -> String {
     });
   } catch (_) {}
 
+  // 0. Align Navigator / WorkerNavigator language & languages across macOS Cocoa & hot-switched tabs
+  const TARGET_LANG = '__NG_TARGET_LANG__';
+  const TARGET_LANGS = Object.freeze(
+    TARGET_LANG.indexOf('-') !== -1 ? [TARGET_LANG, '__NG_PRIMARY_SUBTAG__'] : [TARGET_LANG]
+  );
+  for (const Nav of [globalThis.Navigator, globalThis.WorkerNavigator]) {
+    if (!Nav || !Nav.prototype) continue;
+    const langDesc = Object.getOwnPropertyDescriptor(Nav.prototype, 'language');
+    if (langDesc && typeof langDesc.get === 'function') {
+      const getLang = markNative(function get() { return TARGET_LANG; }, langDesc.get);
+      Object.defineProperty(Nav.prototype, 'language', { ...langDesc, get: getLang });
+    }
+    const langsDesc = Object.getOwnPropertyDescriptor(Nav.prototype, 'languages');
+    if (langsDesc && typeof langsDesc.get === 'function') {
+      const getLangs = markNative(function get() { return TARGET_LANGS; }, langsDesc.get);
+      Object.defineProperty(Nav.prototype, 'languages', { ...langsDesc, get: getLangs });
+    }
+  }
+
   const BLOCKED_CJK_FONTS = new Set([
     'microsoft yahei', 'microsoft yahei ui', 'microsoft yahei light',
     'simsun', 'nsimsun', 'simsun-extb', 'simsun-extg', 'simhei',
@@ -82,6 +112,7 @@ pub fn build_anti_correlation_init_script(locale: &str) -> String {
     'pingfang sc', 'pingfang tc', 'pingfang hk', 'pingfang mo',
     'heiti sc', 'heiti tc', 'songti sc', 'songti tc',
     'kaiti sc', 'kaiti tc', 'yuanti sc', 'yuanti tc',
+    'lingwai sc', 'lingwai tc', 'libian sc', 'libian tc',
     'hiragino sans gb', 'hiragino sans cns', 'lantinghei sc', 'lantinghei tc',
     'baoli sc', 'hanzipen sc', 'hannotate sc', 'wawati sc', 'weibei sc', 'xingkai sc', 'yuppy sc',
     'source han sans sc', 'source han sans cn', 'source han sans tc', 'source han sans tw', 'source han sans hk',
@@ -89,13 +120,14 @@ pub fn build_anti_correlation_init_script(locale: &str) -> String {
     'noto sans cjk sc', 'noto sans cjk tc', 'noto sans cjk hk', 'noto sans sc', 'noto sans tc', 'noto sans hk',
     'noto serif cjk sc', 'noto serif cjk tc', 'noto serif sc', 'noto serif tc',
     'wenquanyi micro hei', 'wenquanyi zen hei', 'droid sans fallback',
-    'harmonyos sans sc', 'harmonyos sans tc', 'misans', 'alibaba puhuiti', 'oppo sans', ' Sarasa ui sc'
+    'harmonyos sans sc', 'harmonyos sans tc', 'misans', 'alibaba puhuiti', 'oppo sans', 'sarasa ui sc',
+    'stheiti', 'apple ligothic', 'apple lisung', 'biaukai', 'biaukai tc'
   ]);
   const HAN_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
 
   const isBlockedFamily = (raw) => {
     if (typeof raw !== 'string') return false;
-    const clean = raw.trim().replace(/^['"]+|['"]+$/g, '').trim().toLowerCase();
+    const clean = raw.trim().replace(/^['"]+|['"]+$/g, '').trim().replace(/^\.+/, '').toLowerCase();
     if (!clean) return false;
     return BLOCKED_CJK_FONTS.has(clean) || HAN_CHAR_RE.test(clean);
   };
@@ -252,18 +284,21 @@ pub fn build_anti_correlation_init_script(locale: &str) -> String {
     }, origQuery);
   }
 
-  // 5. SpeechSynthesis 本地中文 TTS 语音包侧信道过滤
+  // 5. SpeechSynthesis 本地中文 TTS 语音包侧信道过滤（含 Windows Huihui/Kangkang 与 macOS Tingting/Sinji/Meijia）
+  const MAC_CN_VOICE_RE = /\b(ting-?ting|sin-?ji|mei-?jia|yaoyao|huihui|kangkang|xiaoxiao|yunxi)\b/i;
   if (globalThis.SpeechSynthesis && SpeechSynthesis.prototype && typeof SpeechSynthesis.prototype.getVoices === 'function') {
     const origGetVoices = SpeechSynthesis.prototype.getVoices;
     SpeechSynthesis.prototype.getVoices = markNative(function getVoices() {
       const voices = origGetVoices.call(this);
       return Array.isArray(voices)
-        ? voices.filter((v) => !String(v?.lang || '').toLowerCase().startsWith('zh') && !HAN_CHAR_RE.test(String(v?.name || '')))
+        ? voices.filter((v) => !String(v?.lang || '').toLowerCase().startsWith('zh') && !HAN_CHAR_RE.test(String(v?.name || '')) && !MAC_CN_VOICE_RE.test(String(v?.name || '')))
         : voices;
     }, origGetVoices);
   }
-})();"#
-        .to_string()
+})();"#;
+    template
+        .replace("__NG_TARGET_LANG__", &effective_lang)
+        .replace("__NG_PRIMARY_SUBTAG__", &primary_subtag)
 }
 
 /// 解析 Chromium `DevToolsActivePort` 文件内容（第 1 行为本地端口，第 2 行为 `/devtools/browser/<id>` 路径）。
@@ -706,7 +741,7 @@ pub async fn attach_and_spawn_cdp_shield(
     .await?;
 
     if open_new_tab {
-        let _ = send_and_wait_response(
+        let created = send_and_wait_response(
             &mut ws,
             &mut next_id,
             "Target.createTarget",
@@ -715,6 +750,17 @@ pub async fn attach_and_spawn_cdp_shield(
             prof,
         )
         .await?;
+        if let Some(tid) = created.pointer("/result/targetId").and_then(Value::as_str) {
+            let _ = send_and_wait_response(
+                &mut ws,
+                &mut next_id,
+                "Target.activateTarget",
+                json!({ "targetId": tid }),
+                None,
+                prof,
+            )
+            .await;
+        }
     } else if let Some(ref blank_sid) = initial_blank_session {
         let _ = send_and_wait_response(
             &mut ws,
@@ -726,7 +772,7 @@ pub async fn attach_and_spawn_cdp_shield(
         )
         .await?;
     } else {
-        let _ = send_and_wait_response(
+        let created = send_and_wait_response(
             &mut ws,
             &mut next_id,
             "Target.createTarget",
@@ -735,6 +781,17 @@ pub async fn attach_and_spawn_cdp_shield(
             prof,
         )
         .await?;
+        if let Some(tid) = created.pointer("/result/targetId").and_then(Value::as_str) {
+            let _ = send_and_wait_response(
+                &mut ws,
+                &mut next_id,
+                "Target.activateTarget",
+                json!({ "targetId": tid }),
+                None,
+                prof,
+            )
+            .await;
+        }
     }
 
     // 4. 在后台轻量驻留：每当用户新开标签页、弹窗、嵌套 iframe 或 Worker 时自动在首微秒注入时区与字体护盾，浏览器关闭时自动退出
@@ -792,6 +849,8 @@ mod tests {
     fn builds_cjk_shield_for_non_chinese_locales_only() {
         let us_script = build_anti_correlation_init_script("en-US");
         assert!(us_script.contains("microsoft yahei"));
+        assert!(us_script.contains("lingwai sc"));
+        assert!(us_script.contains("TARGET_LANG = 'en-US'"));
         assert!(us_script.contains("CanvasRenderingContext2D"));
         assert!(us_script.contains("CSSStyleDeclaration"));
 

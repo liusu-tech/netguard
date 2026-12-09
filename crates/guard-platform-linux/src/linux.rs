@@ -136,23 +136,111 @@ impl LinuxPlatform {
         Ok(Some(path.clone()))
     }
 
+    fn verify_engine_binary(spec: &CoreLaunchSpec) -> Result<(), EngineError> {
+        if !spec.binary_path.is_file() {
+            return Err(EngineError::new(
+                ErrorCode::BinaryIntegrityFailed,
+                format!("代理核心二进制不存在: {}", spec.binary_path.display()),
+            ));
+        }
+        if guard_drivers::is_untrusted_engine_dir(&spec.binary_path) {
+            return Err(EngineError::new(
+                ErrorCode::BinaryIntegrityFailed,
+                format!(
+                    "拒绝执行不受信任目录中的代理核心: {}",
+                    spec.binary_path.display()
+                ),
+            ));
+        }
+        if unsafe { libc::geteuid() } == 0
+            && !guard_drivers::is_root_owned_trusted_unix_binary(&spec.binary_path)
+        {
+            return Err(EngineError::new(
+                ErrorCode::BinaryIntegrityFailed,
+                format!(
+                    "安全拒绝：代理核心或其上级目录非 root 受控只读权限: {}",
+                    spec.binary_path.display()
+                ),
+            ));
+        }
+        if let Some(ref expected) = spec.expected_sha256 {
+            if !expected.is_empty() {
+                let actual = guard_policy::sha256_file(&spec.binary_path).map_err(|e| {
+                    EngineError::new(ErrorCode::BinaryIntegrityFailed, e.to_string())
+                })?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(EngineError::new(
+                        ErrorCode::BinaryIntegrityFailed,
+                        "代理核心 SHA-256 完整性校验未通过",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scrub_runtime_configs(runtime_dir: &Path) {
+        let Ok(entries) = fs::read_dir(runtime_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("core-") && (name.ends_with(".json") || name.ends_with(".yaml")) {
+                let len = meta.len().min(4 * 1024 * 1024) as usize;
+                if len > 0 {
+                    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&p) {
+                        use std::io::Write;
+                        let _ = f.write_all(&vec![0u8; len]);
+                        let _ = f.sync_all();
+                    }
+                }
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
     fn spawn_sandboxed_core(&self, spec: &CoreLaunchSpec) -> Result<Child, EngineError> {
+        Self::verify_engine_binary(spec)?;
         let _ = self.write_runtime_config(spec)?;
+        let core_home = self.runtime_dir.join("core-home");
+        let _ = fs::create_dir_all(&core_home);
+        let _ = fs::set_permissions(&core_home, fs::Permissions::from_mode(0o700));
+        if self.dialer_uid != 0 {
+            if let Ok(c_home) = std::ffi::CString::new(core_home.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let _ = libc::chown(c_home.as_ptr(), self.dialer_uid, self.dialer_gid);
+                }
+            }
+        }
+
         let mut cmd = Command::new(&spec.binary_path);
         cmd.args(&spec.args)
-            .env("HOME", &self.runtime_dir)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("HOME", &core_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
         let uid = self.dialer_uid;
         let gid = self.dialer_gid;
-        // SAFETY: pre_exec runs only async-signal-safe syscalls: PR_SET_PDEATHSIG + setgid/setuid.
+        // SAFETY: pre_exec runs only async-signal-safe syscalls: PR_SET_PDEATHSIG + setgroups/setgid/setuid.
         unsafe {
             cmd.pre_exec(move || {
                 // Guarantee the proxy engine dies immediately if netguardd exits unexpectedly.
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 if libc::geteuid() == 0 && uid != 0 {
+                    let groups = [gid as libc::gid_t];
+                    if libc::setgroups(1, groups.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     if libc::setgid(gid) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -165,6 +253,7 @@ impl LinuxPlatform {
         }
 
         cmd.spawn().map_err(|e| {
+            Self::scrub_runtime_configs(&self.runtime_dir);
             EngineError::new(
                 ErrorCode::CoreStartFailed,
                 format!("无法启动代理核心 {}: {e}", spec.engine.as_str()),
@@ -440,23 +529,56 @@ impl Platform for LinuxPlatform {
     }
 
     fn validate_core_config(&self, spec: &CoreLaunchSpec) -> Result<(), EngineError> {
+        Self::verify_engine_binary(spec)?;
         let Some(validate_args) = &spec.validate_args else {
             return Ok(());
         };
         let _ = self.write_runtime_config(spec)?;
-        let status = Command::new(&spec.binary_path)
-            .args(validate_args)
-            .env("HOME", &self.runtime_dir)
+        let core_home = self.runtime_dir.join("core-home");
+        let _ = fs::create_dir_all(&core_home);
+        let _ = fs::set_permissions(&core_home, fs::Permissions::from_mode(0o700));
+        if self.dialer_uid != 0 {
+            if let Ok(c_home) = std::ffi::CString::new(core_home.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let _ = libc::chown(c_home.as_ptr(), self.dialer_uid, self.dialer_gid);
+                }
+            }
+        }
+        let uid = self.dialer_uid;
+        let gid = self.dialer_gid;
+        let mut cmd = Command::new(&spec.binary_path);
+        cmd.args(validate_args)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("HOME", &core_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| {
-                EngineError::new(
-                    ErrorCode::CoreValidationFailed,
-                    format!("无法执行核心语法校验: {e}"),
-                )
-            })?;
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::geteuid() == 0 && uid != 0 {
+                    let groups = [gid as libc::gid_t];
+                    if libc::setgroups(1, groups.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let status = cmd.status();
+        Self::scrub_runtime_configs(&self.runtime_dir);
+        let status = status.map_err(|e| {
+            EngineError::new(
+                ErrorCode::CoreValidationFailed,
+                format!("无法执行核心语法校验: {e}"),
+            )
+        })?;
         if !status.success() {
             return Err(EngineError::new(
                 ErrorCode::CoreValidationFailed,
@@ -578,6 +700,7 @@ impl Platform for LinuxPlatform {
         }
         g.socks_cfg = None;
         Self::kill_child(&mut g.child);
+        Self::scrub_runtime_configs(&self.runtime_dir);
         Ok(())
     }
 

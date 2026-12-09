@@ -9,6 +9,10 @@ license = "MIT OR Apache-2.0"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Required when building production binaries via cargo so Tauri embeds `../dist` instead of pointing to `devUrl` (`127.0.0.1:1420`).
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 guard-discovery = { path = "../crates/guard-discovery" }
 guard-policy = { path = "../crates/guard-policy" }

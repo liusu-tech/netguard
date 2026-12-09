@@ -11,8 +11,26 @@
         <string>--socket</string>
         <string>/var/run/netguard/daemon.sock</string>
         <string>--state-dir</string>
-        <string>/Library/Application Support/NetGuard</string>
+        <string>/Library/Application Support/NetGuard/state</string>
+        <string>--runtime-dir</string>
+        <string>/var/run/netguard</string>
     </array>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/netguardd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/netguardd.log</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

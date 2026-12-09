@@ -1,5 +1,7 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod cdp_shield;
+#[cfg(target_os = "macos")]
+mod macos_os_bridge;
 
 use guard_discovery::resolve::resolve_domain_consensus_via_socks5;
 use guard_policy::{
@@ -19,7 +21,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{Manager, State, WindowEvent};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1029,12 +1033,28 @@ mod win_os_bridge {
     }
 }
 
+fn zeroize_secret_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 bytes with 0x00 preserves valid UTF-8 (`\0`) before drop.
+    let bytes = unsafe { s.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
 fn persist_vault(vault: &VaultState) -> Result<(), String> {
     #[cfg(windows)]
     {
         win_os_bridge::save_vault_encrypted(vault)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_os_bridge::save_vault_encrypted(vault)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = vault;
         Ok(())
@@ -1046,7 +1066,11 @@ fn load_initial_vault() -> VaultState {
     {
         win_os_bridge::load_vault_encrypted()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_os_bridge::load_vault_encrypted()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         VaultState::default()
     }
@@ -1073,7 +1097,7 @@ fn is_mutating_request(req: &DaemonRequest) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn resolve_ctl_binary() -> String {
     let installed = "/usr/local/bin/netguard-ctl";
     if Path::new(installed).is_file() {
@@ -1095,28 +1119,164 @@ async fn send_ipc_direct(
     socket_path: &str,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    let stream = tokio::net::UnixStream::connect(socket_path)
-        .await
-        .map_err(|_| {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::UnixStream::connect(socket_path),
+    )
+    .await
+    .map_err(|_| "连接特权守护进程套接字超时。".to_string())?
+    .map_err(|_| {
+        #[cfg(target_os = "macos")]
+        {
+            "无法连接特权守护进程 netguardd，请点击顶部「一键启动守护进程」完成授权部署。"
+                .to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             "无法连接特权守护进程 netguardd，请确认服务已启动（sudo systemctl start netguardd）。"
                 .to_string()
-        })?;
+        }
+    })?;
+
+    // Verify connected Unix domain socket peer is owned by `uid == 0` (root) via kernel `LOCAL_PEERCRED` / `SO_PEERCRED`
+    // (unless an explicit non-root test harness overrides `NETGUARD_ALLOW_UNPRIVILEGED_DAEMON=1`).
+    let allow_unpriv = std::env::var("NETGUARD_ALLOW_UNPRIVILEGED_DAEMON")
+        .ok()
+        .is_some_and(|v| v == "1");
+    if !allow_unpriv {
+        let cred = stream
+            .peer_cred()
+            .map_err(|e| format!("无法校验特权守护进程套接字身份: {e}"))?;
+        if cred.uid() != 0 {
+            return Err(format!(
+                "安全拒绝：守护进程套接字由非特权 UID ({}) 监听，拒绝建立 IPC 通信。",
+                cred.uid()
+            ));
+        }
+    }
+
     let (reader, mut writer) = stream.into_split();
     let mut payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
     payload.push('\n');
-    writer
-        .write_all(payload.as_bytes())
-        .await
+    let write_res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        writer.write_all(payload.as_bytes()),
+    )
+    .await;
+    zeroize_secret_string(&mut payload);
+    write_res
+        .map_err(|_| "IPC 请求发送超时。".to_string())?
         .map_err(|_| "IPC 请求发送失败。".to_string())?;
     let mut line = String::new();
     let mut buf = BufReader::new(reader);
-    buf.read_line(&mut line)
+    tokio::time::timeout(std::time::Duration::from_secs(25), buf.read_line(&mut line))
         .await
+        .map_err(|_| "等待守护进程 IPC 响应超时。".to_string())?
         .map_err(|_| "IPC 响应读取失败。".to_string())?;
     serde_json::from_str(&line).map_err(|_| "IPC 响应格式无效。".to_string())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn resolve_macos_read_socket() -> String {
+    if let Ok(custom) = std::env::var("NETGUARD_SOCKET") {
+        if !custom.trim().is_empty() {
+            return custom;
+        }
+    }
+    let read_sock = "/var/run/netguard/read.sock";
+    if Path::new(read_sock).exists() {
+        read_sock.to_string()
+    } else {
+        "/var/run/netguard/daemon.sock".to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_admin_socket() -> String {
+    if let Ok(custom) = std::env::var("NETGUARD_SOCKET") {
+        if !custom.trim().is_empty() {
+            return custom;
+        }
+    }
+    let admin_sock = "/var/run/netguard/admin.sock";
+    if Path::new(admin_sock).exists() {
+        admin_sock.to_string()
+    } else {
+        "/var/run/netguard/daemon.sock".to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_elevated_ctl_file_macos(
+    subcommand: &str,
+    payload: &str,
+) -> Result<DaemonResponse, String> {
+    let ctl_bin = macos_os_bridge::resolve_ctl_binary_macos();
+    let channel_dir = macos_os_bridge::private_ipc_channel_dir()?;
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let in_guard = macos_os_bridge::ZeroizingTempFile::create_protected(
+        channel_dir.join(format!("ng-req-{nonce}.json")),
+        payload.as_bytes(),
+    )?;
+    let out_guard = macos_os_bridge::ZeroizingTempFile::create_protected(
+        channel_dir.join(format!("ng-resp-{nonce}.json")),
+        b"",
+    )?;
+
+    let in_str = in_guard
+        .path()
+        .to_str()
+        .ok_or_else(|| "临时请求路径包含无效 UTF-8 字符".to_string())?
+        .to_string();
+    let out_str = out_guard
+        .path()
+        .to_str()
+        .ok_or_else(|| "临时响应路径包含无效 UTF-8 字符".to_string())?
+        .to_string();
+    let mut args = Vec::new();
+    let custom_sock = std::env::var("NETGUARD_SOCKET").ok();
+    if let Some(ref s) = custom_sock {
+        if !s.trim().is_empty() {
+            args.push("--socket");
+            args.push(s.as_str());
+        }
+    }
+    args.extend_from_slice(&[subcommand, "--input", &in_str, "--output", &out_str]);
+
+    let exit_code = macos_os_bridge::run_elevated_executable(
+        &ctl_bin,
+        &args,
+        std::time::Duration::from_secs(60),
+    )
+    .await?;
+
+    if exit_code == 0 {
+        let text = std::fs::read_to_string(out_guard.path())
+            .map_err(|_| "未收到 macOS 提权助手响应。".to_string())?;
+        serde_json::from_str(text.trim())
+            .map_err(|_| "macOS 提权助手返回了无效的 IPC JSON。".to_string())
+    } else {
+        Err("管理员授权操作未完成或 netguardd 守护进程未启动。".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn send_ipc(request: &DaemonRequest) -> Result<DaemonResponse, String> {
+    // SAFETY: Standard POSIX geteuid call.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if !is_mutating_request(request) {
+        return send_ipc_direct(&resolve_macos_read_socket(), request).await;
+    }
+    if is_root {
+        return send_ipc_direct(&resolve_macos_admin_socket(), request).await;
+    }
+    let mut payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    let res = run_elevated_ctl_file_macos("rpc-file", &payload).await;
+    zeroize_secret_string(&mut payload);
+    res
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn send_ipc(request: &DaemonRequest) -> Result<DaemonResponse, String> {
     let socket_path = std::env::var("NETGUARD_SOCKET")
         .unwrap_or_else(|_| "/run/netguard/daemon.sock".to_string());
@@ -1302,11 +1462,12 @@ fn resolve_host_blocking(host: &str) -> Result<IpAddr, PolicyError> {
 
 fn extract_clash_handover(
     raw: &str,
+    config_path: Option<&Path>,
     client_kind: ExternalClientKind,
     restore_tun_on_disable: bool,
 ) -> Option<ExternalHandoverSpec> {
     let doc: serde_yaml::Value = serde_yaml::from_str(raw).ok()?;
-    let controller_addr = doc
+    let configured = doc
         .get("external-controller")
         .and_then(serde_yaml::Value::as_str)
         .map(str::trim)
@@ -1325,6 +1486,8 @@ fn extract_clash_handover(
                     }
                 })
         });
+    let controller_addr =
+        guard_discovery::resolve_effective_clash_controller(configured, config_path);
     let controller_secret = doc
         .get("secret")
         .and_then(serde_yaml::Value::as_str)
@@ -1385,8 +1548,21 @@ async fn guard_list_engines() -> Result<Vec<EngineInfo>, String> {
 
 #[tauri::command]
 async fn guard_discover_clients() -> Result<Vec<DiscoveredClient>, String> {
-    // 优先在桌面端进程内执行毫秒级原生扫描，并仅合并守护进程侧同样处于活跃运行态的额外实例，彻底排除已卸载/未打开软件的残留文件。
-    let mut local = guard_discovery::discover_local_clients(&[]).await;
+    // 优先在桌面端进程内执行毫秒级原生扫描（Unix 下仅扫描当前登录用户 $HOME），并仅合并守护进程侧同样处于活跃运行态的额外实例。
+    let scoped_homes: Vec<std::path::PathBuf> = {
+        #[cfg(unix)]
+        {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .into_iter()
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    };
+    let mut local = guard_discovery::discover_local_clients(&scoped_homes).await;
     if let Ok(Ok(DaemonResponse::Clients {
         clients: daemon_clients,
     })) = tokio::time::timeout(
@@ -1543,10 +1719,8 @@ async fn import_raw_payload_into_vault(
 ) -> Result<Vec<SanitizedNodeSummary>, String> {
     let mut content = maybe_fetch_subscription_url(raw_payload).await?;
     let parsed_res = parse_nodes_smart(source_format, &content).map_err(|e| e.to_string());
-    // 解析完成后立即擦除内存中的明文订阅缓冲。
-    unsafe {
-        content.as_bytes_mut().fill(0);
-    }
+    // 解析完成后立即使用 volatile 写屏障擦除内存中的明文订阅缓冲。
+    zeroize_secret_string(&mut content);
     let parsed = parsed_res?;
 
     if parsed.is_empty() {
@@ -1581,9 +1755,7 @@ async fn guard_import_nodes(
     let res =
         import_raw_payload_into_vault(request.source_format.as_str(), &request.payload, &vault)
             .await;
-    unsafe {
-        request.payload.as_bytes_mut().fill(0);
-    }
+    zeroize_secret_string(&mut request.payload);
     res
 }
 
@@ -1596,12 +1768,17 @@ async fn guard_import_from_clipboard(
     {
         let mut clip = win_os_bridge::read_clipboard_unicode_text()?;
         let res = import_raw_payload_into_vault(source_format.as_str(), &clip, &vault).await;
-        unsafe {
-            clip.as_bytes_mut().fill(0);
-        }
+        zeroize_secret_string(&mut clip);
         res
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut clip = macos_os_bridge::read_clipboard_unicode_text()?;
+        let res = import_raw_payload_into_vault(source_format.as_str(), &clip, &vault).await;
+        zeroize_secret_string(&mut clip);
+        res
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (source_format, vault);
         Err("当前系统环境暂不支持原生剪贴板直读，请使用手动输入框导入。".to_string())
@@ -1641,7 +1818,7 @@ async fn guard_import_from_client(
     if meta.len() > 4 * 1024 * 1024 {
         return Err("客户端配置文件超过 4 MiB 安全上限。".to_string());
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取客户端配置失败: {e}"))?;
+    let mut raw = std::fs::read_to_string(path).map_err(|e| format!("读取客户端配置失败: {e}"))?;
 
     // 仅针对用户本次勾选且 server 为域名的节点尝试经本地 SOCKS5 双 DNS 共识解析，避免全表大量节点串行阻塞。
     let mut pre_resolved = HashMap::new();
@@ -1681,7 +1858,7 @@ async fn guard_import_from_client(
         resolve_host_blocking(host).or(Ok(placeholder))
     };
 
-    let all_nodes = match client.client_kind {
+    let all_nodes_res = match client.client_kind {
         ExternalClientKind::V2RayN => {
             if client.config_path.to_ascii_lowercase().contains("sing_box") {
                 import_singbox_json(&raw, resolver)
@@ -1694,7 +1871,15 @@ async fn guard_import_from_client(
         }
         _ => import_clash_yaml(&raw, resolver),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string());
+    let handover = extract_clash_handover(
+        &raw,
+        Some(Path::new(&client.config_path)),
+        client.client_kind,
+        restore_tun_on_disable,
+    );
+    zeroize_secret_string(&mut raw);
+    let all_nodes = all_nodes_res?;
 
     // 严格按 node_names 传入顺序保留（使真实活跃节点始终排在首位作为主节点，其余作为自动故障转移备用节点），并排除未能解析出真实 IP 的占位节点。
     let mut picked: Vec<NodeSpec> = Vec::new();
@@ -1716,8 +1901,6 @@ async fn guard_import_from_client(
             "所选节点均未通过安全校验或域名无法解析（需启用 TLS/SNI 且公网地址可达）。".to_string(),
         );
     }
-
-    let handover = extract_clash_handover(&raw, client.client_kind, restore_tun_on_disable);
 
     let mut guard = vault
         .lock()
@@ -1878,6 +2061,26 @@ async fn guard_enable(
         }
     };
 
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 非 root 桌面端同样将 Prepare -> Arm -> Activate 合并为单次 Touch ID / 管理员授权执行。
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            let mut flow_payload = serde_json::json!({
+                "flow": "enable",
+                "prepare": prepare_req,
+            })
+            .to_string();
+            let flow_res = run_elevated_ctl_file_macos("rpc-flow-file", &flow_payload).await;
+            zeroize_secret_string(&mut flow_payload);
+            return match flow_res? {
+                DaemonResponse::Status(s) => Ok(s),
+                DaemonResponse::Error { message, .. } => Err(message),
+                _ => Err("开启隔离提权流程返回了非预期响应。".to_string()),
+            };
+        }
+    }
+
     #[cfg(not(windows))]
     let prep = send_ipc(&prepare_req).await?;
 
@@ -1979,6 +2182,21 @@ async fn guard_disable() -> Result<StatusSnapshot, String> {
         }
     };
 
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 非 root 桌面端将 Status -> BeginDisable -> FinishDisable 合并为单次 Touch ID / 管理员授权执行。
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            return match run_elevated_ctl_file_macos("rpc-flow-file", r#"{"flow":"disable"}"#)
+                .await?
+            {
+                DaemonResponse::Status(s) => Ok(s),
+                DaemonResponse::Error { message, .. } => Err(message),
+                _ => Err("关闭隔离提权流程返回了非预期响应。".to_string()),
+            };
+        }
+    }
+
     #[cfg(not(windows))]
     let bd = send_ipc(&begin_req).await?;
 
@@ -2060,10 +2278,14 @@ async fn guard_run_diagnostics(
     let report = guard_probe::run_home_diagnostics(ctx).await;
 
     if let Some(exit_ip) = report.ip_attributes.ip.clone() {
-        let active_node_name = vault
-            .lock()
-            .ok()
-            .and_then(|g| g.nodes.first().map(|n| n.name.clone()));
+        let probed_id = status_snap
+            .as_ref()
+            .and_then(|s| s.proxy_probe.active_node_id.as_deref());
+        let active_node_name = vault.lock().ok().and_then(|g| {
+            probed_id
+                .and_then(|id| g.nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()))
+                .or_else(|| g.nodes.first().map(|n| n.name.clone()))
+        });
         let entry = IpHistoryEntry {
             id: uuid::Uuid::new_v4().to_string(),
             checked_at_unix: report.checked_at_unix,
@@ -2121,6 +2343,7 @@ fn resolve_daemon_binary_win() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 fn dir_is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -2170,7 +2393,13 @@ fn resolve_writable_engines_dir() -> Result<std::path::PathBuf, String> {
         }
         Ok(std::path::PathBuf::from(r"C:\ProgramData\NetGuard\engines"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(std::path::PathBuf::from(
+            "/Library/Application Support/NetGuard/engines",
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -2233,7 +2462,7 @@ async fn is_registered_service_for_binary(daemon_exe: &Path) -> bool {
     service_qc_matches_binary(&stdout, daemon_exe)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn daemon_status_matches_expected_sha(
     st: &StatusSnapshot,
     expected_sha: Option<&str>,
@@ -2247,7 +2476,7 @@ fn daemon_status_matches_expected_sha(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static ENSURE_DAEMON_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 #[tauri::command]
@@ -2351,7 +2580,90 @@ async fn guard_ensure_daemon() -> Result<String, String> {
         }
         Err("已触发守护进程启动但命名管道在 10 秒内未就绪，请检查安全软件拦截或以管理员手动运行 netguardd.exe serve。".to_string())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = ENSURE_DAEMON_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let daemon_exe = macos_os_bridge::resolve_daemon_binary_macos();
+        let expected_sha = daemon_exe
+            .as_ref()
+            .and_then(|p| guard_policy::sha256_file(p).ok());
+        let mut replace_stale = false;
+
+        if let Ok(DaemonResponse::Status(st)) =
+            send_ipc_direct(&resolve_macos_read_socket(), &DaemonRequest::Status {}).await
+        {
+            let sha_matches =
+                daemon_status_matches_expected_sha(&st, expected_sha.as_deref()).unwrap_or(true);
+            if sha_matches || st.phase != Phase::Normal || daemon_exe.is_none() {
+                return Ok("已连接运行中的 macOS NetGuard 守护进程。".to_string());
+            }
+            replace_stale = true;
+        }
+
+        let Some(daemon_bin) = daemon_exe else {
+            return Err(
+                "未找到同级目录或 /Library/PrivilegedHelperTools 下的 netguardd 二进制。"
+                    .to_string(),
+            );
+        };
+
+        let ctl_bin = macos_os_bridge::resolve_ctl_binary_macos();
+        let daemon_str = daemon_bin
+            .to_str()
+            .ok_or_else(|| "netguardd 路径包含无效 UTF-8 字符".to_string())?
+            .to_string();
+        match macos_os_bridge::run_elevated_executable(
+            &ctl_bin,
+            &["ensure-daemon", "--daemon-exe", &daemon_str, "--service"],
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(code) => {
+                if send_ipc_direct(&resolve_macos_read_socket(), &DaemonRequest::Status {})
+                    .await
+                    .is_ok()
+                {
+                    return Ok("已连接运行中的 macOS NetGuard 守护进程。".to_string());
+                }
+                return Err(format!("部署 macOS 守护进程返回非零退出码 (exit={code})。"));
+            }
+            Err(err) => {
+                if send_ipc_direct(&resolve_macos_read_socket(), &DaemonRequest::Status {})
+                    .await
+                    .is_ok()
+                {
+                    return Ok("已连接运行中的 macOS NetGuard 守护进程。".to_string());
+                }
+                return Err(err);
+            }
+        }
+
+        for _ in 0..50 {
+            if let Ok(DaemonResponse::Status(st)) =
+                send_ipc_direct(&resolve_macos_read_socket(), &DaemonRequest::Status {}).await
+            {
+                let sha_ok = !replace_stale
+                    || daemon_status_matches_expected_sha(&st, expected_sha.as_deref())
+                        .unwrap_or(true);
+                if sha_ok {
+                    return Ok(if replace_stale {
+                        "已自动将后台旧版 macOS 守护进程平滑升级为当前最新版本。".to_string()
+                    } else {
+                        "已成功部署并启动 macOS 特权守护进程。".to_string()
+                    });
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        Err("已触发 macOS LaunchDaemon 部署但套接字在 10 秒内未就绪，请检查系统日志或运行 sudo netguardd serve。".to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = send_ipc(&DaemonRequest::Status {}).await?;
         Ok("守护进程已在线。".to_string())
@@ -2377,8 +2689,14 @@ async fn guard_open_engines_dir() -> Result<String, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let dir = resolve_writable_engines_dir()?;
+        let open_target = if dir.is_dir() {
+            dir
+        } else {
+            std::path::PathBuf::from("/Library/Application Support")
+        };
         let _ = std::process::Command::new("open")
-            .arg(&dir)
+            .arg(&open_target)
             .spawn()
             .map_err(|e| format!("无法打开引擎目录: {e}"))?;
     }
@@ -2505,11 +2823,16 @@ fn find_extracted_engine_exe(root: &Path, engine: EngineKind) -> Option<std::pat
 
 #[tauri::command]
 async fn guard_download_engine(engine: EngineKind) -> Result<Vec<EngineInfo>, String> {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_os_bridge::download_and_install_macos_engine(engine).await?;
+        guard_list_engines().await
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = engine;
         Err(
-            "当前一键下载官方核心仅支持 Windows，请通过系统包管理器或手动放入引擎目录。"
+            "当前一键下载官方核心仅支持 Windows 与 macOS，Linux 请通过系统包管理器或手动放入引擎目录。"
                 .to_string(),
         )
     }
@@ -2842,8 +3165,21 @@ async fn guard_launch_aligned_browser(
             tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         }
 
-        let (port, ws_path) = active_ep
-            .ok_or_else(|| format!("等待 {browser_name} 本地防关联护盾通道就绪超时，请重试。"))?;
+        let (port, ws_path) = match active_ep {
+            Some(ep) => ep,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "等待 {browser_name} 本地防关联护盾通道就绪超时，请重试。"
+                ));
+            }
+        };
+
+        // Reap the browser child process asynchronously when the user closes it so no zombie remains.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
 
         cdp_shield::attach_and_spawn_cdp_shield(
             port,
@@ -2860,7 +3196,111 @@ async fn guard_launch_aligned_browser(
         ))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (browser_name, browser_exe) = macos_os_bridge::locate_chromium_browser_macos()
+            .ok_or_else(|| {
+                "未在 /Applications 找到 Google Chrome、Microsoft Edge 或 Brave Browser。"
+                    .to_string()
+            })?;
+        let base_dir = macos_os_bridge::netguard_user_data_dir().ok_or_else(|| {
+            "无法创建独立浏览器工作目录 (~/Library/Application Support/NetGuard)。".to_string()
+        })?;
+        let profile_dir = base_dir.join("aligned-browser-profile");
+        std::fs::create_dir_all(&profile_dir)
+            .map_err(|e| format!("创建独立防关联配置目录失败: {e}"))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        if let Some((port, ws_path)) = cdp_shield::try_connect_existing_devtools(&profile_dir).await
+        {
+            cdp_shield::attach_and_spawn_cdp_shield(
+                port,
+                ws_path,
+                clean_tz.clone(),
+                lang_tag.to_string(),
+                "https://claude.ai".to_string(),
+                true,
+            )
+            .await?;
+            return Ok(format!(
+                "已同步更新运行中的 {browser_name} 防关联窗口并新开标签页（原生时区：{clean_tz}，语言：{lang_tag}，中文字体与 WebRTC 指纹护盾已激活）。"
+            ));
+        }
+
+        let port_file = profile_dir.join("DevToolsActivePort");
+        let _ = std::fs::remove_file(&port_file);
+
+        let mut child = macos_os_bridge::spawn_aligned_chromium_macos(
+            &browser_exe,
+            &profile_dir,
+            &clean_tz,
+            &posix_locale,
+            lang_tag,
+            accept_lang,
+        )
+        .map_err(|e| format!("启动 {browser_name} 隔离会话失败: {e}"))?;
+
+        let mut active_ep: Option<(u16, String)> = None;
+        let mut retried_legacy = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if let Some(ep) = cdp_shield::try_connect_existing_devtools(&profile_dir).await {
+                active_ep = Some(ep);
+                break;
+            }
+            if !retried_legacy && matches!(child.try_wait(), Ok(Some(_))) {
+                retried_legacy = true;
+                macos_os_bridge::close_legacy_unshielded_aligned_browser_macos().await;
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = std::fs::remove_file(&port_file);
+                child = macos_os_bridge::spawn_aligned_chromium_macos(
+                    &browser_exe,
+                    &profile_dir,
+                    &clean_tz,
+                    &posix_locale,
+                    lang_tag,
+                    accept_lang,
+                )
+                .map_err(|e| format!("重启 {browser_name} 受保护隔离会话失败: {e}"))?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        }
+
+        let (port, ws_path) = match active_ep {
+            Some(ep) => ep,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "等待 {browser_name} 本地防关联护盾通道就绪超时，请重试。"
+                ));
+            }
+        };
+
+        // Reap the browser child process asynchronously when the user closes it so no zombie remains.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        cdp_shield::attach_and_spawn_cdp_shield(
+            port,
+            ws_path,
+            clean_tz.clone(),
+            lang_tag.to_string(),
+            "https://claude.ai".to_string(),
+            false,
+        )
+        .await?;
+
+        Ok(format!(
+            "已启动 {browser_name} 原生防关联窗口（C++ 时区：{clean_tz}，语言：{lang_tag}，中文字体与 WebRTC 指纹护盾已生效，macOS 系统真实设置未作任何修改）。"
+        ))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = posix_locale;
         Err(format!(
@@ -2905,7 +3345,12 @@ async fn guard_launch_aligned_terminal(
         ))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_os_bridge::launch_aligned_terminal_macos(&clean_tz, &posix_locale).await
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(format!(
             "请在终端执行 export TZ={clean_tz} LANG={posix_locale}"
@@ -2966,8 +3411,11 @@ pub fn run() {
             let mut tray_builder = TrayIconBuilder::with_id("netguard-tray")
                 .menu(&menu)
                 .tooltip("NetGuard — 跨平台严格网络隔离")
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .on_tray_icon_event(|tray, event| {
+                    #[cfg(target_os = "macos")]
+                    let _ = (tray, event);
+                    #[cfg(not(target_os = "macos"))]
                     if matches!(
                         event,
                         TrayIconEvent::Click {
@@ -2993,13 +3441,19 @@ pub fn run() {
                     "tray_disable_quit" => {
                         let handle = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
+                            let mut can_exit = true;
                             if let Ok(st) = guard_status().await {
-                                if st.phase != Phase::Normal {
-                                    let _ = guard_disable().await;
+                                if st.phase != Phase::Normal && guard_disable().await.is_err() {
+                                    can_exit = false;
                                 }
                             }
-                            ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
-                            handle.exit(0);
+                            if can_exit {
+                                ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+                                handle.exit(0);
+                            } else {
+                                // User canceled Touch ID / UAC or disable failed: keep UI open so host isn't left locked without controls!
+                                show_main_window(&handle);
+                            }
                         });
                     }
                     _ => {}
@@ -3048,8 +3502,12 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if !ALLOW_APP_EXIT.load(Ordering::SeqCst) {
-                    // 点击右上角关闭按钮时最小化隐藏至右下角系统托盘小图标，避免误关退出。
+                    // 点击关闭按钮时隐藏至系统菜单栏 / 托盘，避免误关退出；macOS 全屏态下先退出全屏以防残留黑屏桌面空间。
                     api.prevent_close();
+                    #[cfg(target_os = "macos")]
+                    if window.is_fullscreen().unwrap_or(false) {
+                        let _ = window.set_fullscreen(false);
+                    }
                     let _ = window.hide();
                 }
             }
@@ -3080,8 +3538,16 @@ pub fn run() {
             guard_launch_aligned_browser,
             guard_launch_aligned_terminal,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NetGuard desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building NetGuard desktop application")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app_handle);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(all(test, windows))]

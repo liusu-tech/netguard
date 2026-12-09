@@ -20,6 +20,11 @@ fn compile_mihomo_proxy(
     m.insert("udp".into(), json!(node.udp));
     m.insert("skip-cert-verify".into(), json!(false));
 
+    let mihomo_net = match node.transport {
+        NodeTransport::HttpUpgrade => "ws",
+        other => other.as_str(),
+    };
+
     match (&node.protocol, &node.auth) {
         (
             ProxyProtocol::Vless,
@@ -32,7 +37,7 @@ fn compile_mihomo_proxy(
             m.insert("type".into(), json!("vless"));
             m.insert("uuid".into(), json!(uuid));
             m.insert("tls".into(), json!(true));
-            m.insert("network".into(), json!(node.transport.as_str()));
+            m.insert("network".into(), json!(mihomo_net));
             if let Some(f) = flow {
                 m.insert("flow".into(), json!(f));
             }
@@ -43,7 +48,7 @@ fn compile_mihomo_proxy(
         (ProxyProtocol::Trojan, NodeAuth::Trojan { password }) => {
             m.insert("type".into(), json!("trojan"));
             m.insert("password".into(), json!(password));
-            m.insert("network".into(), json!(node.transport.as_str()));
+            m.insert("network".into(), json!(mihomo_net));
         }
         (
             ProxyProtocol::Vmess,
@@ -61,7 +66,7 @@ fn compile_mihomo_proxy(
                 json!(security.as_deref().unwrap_or("auto")),
             );
             m.insert("tls".into(), json!(node.tls.is_some()));
-            m.insert("network".into(), json!(node.transport.as_str()));
+            m.insert("network".into(), json!(mihomo_net));
         }
         (ProxyProtocol::Shadowsocks, NodeAuth::Shadowsocks { cipher, password }) => {
             m.insert("type".into(), json!("ss"));
@@ -82,6 +87,9 @@ fn compile_mihomo_proxy(
             ProxyProtocol::Shadowsocks => "servername",
         };
         m.insert(sni_key.into(), json!(tls.server_name));
+        if !tls.alpn.is_empty() {
+            m.insert("alpn".into(), json!(tls.alpn));
+        }
         if let Some(fp) = &tls.fingerprint {
             m.insert("client-fingerprint".into(), json!(fp));
         }
@@ -96,14 +104,20 @@ fn compile_mihomo_proxy(
         }
     }
 
-    if node.transport == NodeTransport::Ws {
-        if let Some(ws) = &node.ws_opts {
-            let mut ws_obj = json!({ "path": ws.path });
-            if let Some(host) = &ws.host {
-                ws_obj["headers"] = json!({ "Host": host });
-            }
-            m.insert("ws-opts".into(), ws_obj);
+    if matches!(
+        node.transport,
+        NodeTransport::Ws | NodeTransport::HttpUpgrade
+    ) {
+        let mut ws_obj = json!({
+            "path": node.ws_opts.as_ref().map(|w| w.path.as_str()).unwrap_or("/"),
+        });
+        if let Some(host) = node.ws_opts.as_ref().and_then(|w| w.host.as_ref()) {
+            ws_obj["headers"] = json!({ "Host": host });
         }
+        if node.transport == NodeTransport::HttpUpgrade {
+            ws_obj["v2ray-http-upgrade"] = json!(true);
+        }
+        m.insert("ws-opts".into(), ws_obj);
     } else if node.transport == NodeTransport::Grpc {
         if let Some(grpc) = &node.grpc_opts {
             m.insert(

@@ -83,6 +83,33 @@ pub fn parse_controller_endpoint(raw: &str) -> Result<ControllerEndpoint, Discov
                 "安全拒绝：Unix 控制器路径必须为不含 .. 的绝对路径 ({sock_str})"
             )));
         }
+        let lower = sock_str.to_ascii_lowercase();
+        if lower.starts_with("/tmp/")
+            || lower.starts_with("/private/tmp/")
+            || lower.starts_with("/var/tmp/")
+            || lower.starts_with("/private/var/tmp/")
+            || lower.contains("/netguard/")
+        {
+            return Err(DiscoveryError::SecurityRejected(format!(
+                "安全拒绝：禁止连接不受信任或受保护的守护进程套接字 ({sock_str})"
+            )));
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let looks_like_proxy_ctl = file_name.ends_with(".sock")
+            && (file_name.contains("mihomo")
+                || file_name.contains("clash")
+                || file_name.contains("verge")
+                || file_name.contains("flclash")
+                || file_name.contains("party")
+                || file_name.contains("nyanpasu"));
+        if !looks_like_proxy_ctl {
+            return Err(DiscoveryError::SecurityRejected(format!(
+                "安全拒绝：非受支持的代理控制器 Unix 套接字名称 ({sock_str})"
+            )));
+        }
         return Ok(ControllerEndpoint::UnixSocket(path));
     }
 
@@ -350,4 +377,22 @@ pub async fn set_clash_tun_enabled<E: Into<ControllerEndpoint>>(
         )));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricts_unix_controller_endpoints_to_safe_proxy_sockets() {
+        assert!(parse_controller_endpoint(
+            "unix:///var/run/clash-verge-service/users/501/verge-mihomo.sock"
+        )
+        .is_ok());
+        // Reject world-writable /tmp spoofing, NetGuard own daemon sockets, and arbitrary system sockets
+        assert!(parse_controller_endpoint("unix:///tmp/verge-mihomo.sock").is_err());
+        assert!(parse_controller_endpoint("unix:///var/run/netguard/admin.sock").is_err());
+        assert!(parse_controller_endpoint("unix:///var/run/docker.sock").is_err());
+        assert!(parse_controller_endpoint("unix:///var/run/../tmp/verge.sock").is_err());
+    }
 }

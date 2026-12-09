@@ -1311,6 +1311,7 @@ dependencies = [
  "guard-policy",
  "guard-protocol",
  "guard-tun",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",

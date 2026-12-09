@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 pub const DEFAULT_TUN_NAME: &str = "ng0";
+pub const DEFAULT_MACOS_TUN_NAME: &str = "utun99";
 pub const DEFAULT_DNS_LISTEN_IPV4: &str = "127.77.0.1";
 pub const PROTOCOL_VERSION: u32 = 1;
 

@@ -579,8 +579,12 @@ export function HomeDiagnosticsPanel({
             <div>
               <span className="text-[var(--fg-muted)] block">统一接管 / IPv6</span>
               <span className="font-semibold text-[var(--fg)]">
-                {status?.captureState === 'TunReady' ? 'ng0 就绪' : '未启动'} ·{' '}
-                {diagnostics?.ipv6.exposed ? 'IPv6 暴露' : 'IPv6 已隔离'}
+                {status?.captureState === 'TunReady'
+                  ? status.capabilities.platform === 'macos'
+                    ? 'utun 就绪'
+                    : 'ng0 就绪'
+                  : '未启动'}{' '}
+                · {diagnostics?.ipv6.exposed ? 'IPv6 暴露' : 'IPv6 已隔离'}
               </span>
             </div>
             <div>
@@ -849,7 +853,7 @@ export function HomeDiagnosticsPanel({
               <button
                 type="button"
                 onClick={() => void onLaunchAlignedBrowser()}
-                title="不修改 Windows 真实系统时间与字体，为独立浏览器原生覆写系统时区/偏移、语言并屏蔽中文字体探测"
+                title="不修改宿主机真实系统时间与字体，为独立浏览器原生覆写系统时区/偏移、语言并屏蔽中文字体探测"
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:opacity-95 cursor-pointer"
               >
                 <ExternalLink className="w-3 h-3" />

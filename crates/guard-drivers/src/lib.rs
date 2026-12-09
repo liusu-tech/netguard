@@ -115,7 +115,33 @@ pub fn default_binary_candidates(kind: EngineKind) -> &'static [&'static str] {
             EngineKind::CustomBinary => &[],
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        match kind {
+            EngineKind::Xray => &[
+                "/Library/Application Support/NetGuard/engines/xray",
+                "/Library/PrivilegedHelperTools/xray",
+                "/usr/local/lib/netguard/xray",
+            ],
+            EngineKind::V2Ray => &[
+                "/Library/Application Support/NetGuard/engines/v2ray",
+                "/Library/PrivilegedHelperTools/v2ray",
+                "/usr/local/lib/netguard/v2ray",
+            ],
+            EngineKind::Mihomo => &[
+                "/Library/Application Support/NetGuard/engines/mihomo",
+                "/Library/PrivilegedHelperTools/mihomo",
+                "/usr/local/lib/netguard/mihomo",
+            ],
+            EngineKind::SingBox => &[
+                "/Library/Application Support/NetGuard/engines/sing-box",
+                "/Library/PrivilegedHelperTools/sing-box",
+                "/usr/local/lib/netguard/sing-box",
+            ],
+            EngineKind::CustomBinary => &[],
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         match kind {
             EngineKind::Xray => &[
@@ -161,6 +187,16 @@ pub fn is_untrusted_engine_dir(dir: &Path) -> bool {
         || lower.ends_with("\\downloads")
         || lower.contains("\\users\\public\\")
         || lower.ends_with("\\users\\public")
+        || lower.contains(":\\users\\")
+        || lower.starts_with("\\users\\")
+        || lower.starts_with("\\home\\")
+        || lower.starts_with("\\opt\\homebrew\\")
+        || lower.starts_with("\\tmp\\")
+        || lower.starts_with("\\private\\tmp\\")
+        || lower.starts_with("\\var\\tmp\\")
+        || lower.starts_with("\\private\\var\\tmp\\")
+        || lower.starts_with("\\users\\shared\\")
+        || lower.contains("\\library\\caches\\")
     {
         return true;
     }
@@ -179,16 +215,55 @@ pub fn is_untrusted_engine_dir(dir: &Path) -> bool {
     false
 }
 
+/// On Unix (macOS & Linux), verify that a managed engine binary and its parent directory are
+/// root-owned (`uid == 0`), non-symlink at the binary leaf, and not group- or world-writable (`0022`).
+#[cfg(unix)]
+pub fn is_root_owned_trusted_unix_binary(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(bin_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !bin_meta.file_type().is_file() || bin_meta.uid() != 0 || (bin_meta.mode() & 0o022) != 0 {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !parent_meta.file_type().is_dir()
+        || parent_meta.uid() != 0
+        || (parent_meta.mode() & 0o022) != 0
+    {
+        return false;
+    }
+    let mut cur = parent.parent();
+    while let Some(anc) = cur {
+        if let Ok(m) = std::fs::metadata(anc) {
+            if m.uid() != 0 {
+                return false;
+            }
+            // Reject world-writable ancestor directories unless protected by sticky bit (`01000`).
+            if (m.mode() & 0o002) != 0 && (m.mode() & 0o1000) == 0 {
+                return false;
+            }
+        }
+        cur = anc.parent();
+    }
+    true
+}
+
 pub fn resolve_engine_binary(
     kind: EngineKind,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, DriverError> {
     if let Some(p) = override_path {
-        if p.is_file() {
+        if p.is_file() && !is_untrusted_engine_dir(p) {
             return Ok(p.to_path_buf());
         }
         return Err(DriverError::BinaryError(format!(
-            "指定的引擎二进制不存在: {}",
+            "指定的引擎二进制不存在或位于不受信任目录: {}",
             p.display()
         )));
     }
@@ -199,13 +274,17 @@ pub fn resolve_engine_binary(
         EngineKind::SingBox => &["sing-box.exe", "sing-box"],
         EngineKind::CustomBinary => &[],
     };
-    // 仅允许受控目录（当前守护进程/安装器同级目录，排除临时目录与用户 AppData，以及固定系统级受控目录）。
+    // 仅允许受控目录（当前守护进程/安装器同级受保护目录，以及固定系统级 root 受控目录）。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if !is_untrusted_engine_dir(dir) {
                 for name in names {
                     for cand in [dir.join("engines").join(name), dir.join(name)] {
                         if cand.is_file() {
+                            #[cfg(unix)]
+                            if !is_root_owned_trusted_unix_binary(&cand) {
+                                continue;
+                            }
                             return Ok(cand);
                         }
                     }
@@ -216,12 +295,24 @@ pub fn resolve_engine_binary(
     for candidate in default_binary_candidates(kind) {
         let p = Path::new(candidate);
         if p.is_file() {
+            #[cfg(unix)]
+            if !is_root_owned_trusted_unix_binary(p) {
+                continue;
+            }
             return Ok(p.to_path_buf());
         }
     }
+    let expected_dir = if cfg!(target_os = "macos") {
+        "/Library/Application Support/NetGuard/engines"
+    } else if cfg!(target_os = "windows") {
+        r"C:\ProgramData\NetGuard\engines"
+    } else {
+        "/usr/local/lib/netguard"
+    };
     Err(DriverError::BinaryError(format!(
-        "未在系统受控路径找到 {} 核心（请前往「代理与节点」点击「一键下载」安装至受保护目录，或由管理员放入 C:\\ProgramData\\NetGuard\\engines 目录）",
-        kind.as_str()
+        "未在系统受控路径找到 {} 核心（请前往「代理与节点」点击「一键下载」安装至受保护目录，或由管理员放入 {} 目录）",
+        kind.as_str(),
+        expected_dir
     )))
 }
 
@@ -296,6 +387,14 @@ mod tests {
             r"C:\Users\Alice\AppData\Roaming\Temp"
         )));
         assert!(is_untrusted_engine_dir(Path::new(r"C:\Windows\Temp")));
+        assert!(is_untrusted_engine_dir(Path::new(
+            "/Users/alice/bin/mihomo"
+        )));
+        assert!(is_untrusted_engine_dir(Path::new("/home/alice/bin/xray")));
+        assert!(is_untrusted_engine_dir(Path::new("/opt/homebrew/bin/xray")));
+        assert!(!is_untrusted_engine_dir(Path::new(
+            "/Library/Application Support/NetGuard/engines"
+        )));
         assert!(!is_untrusted_engine_dir(Path::new(
             r"C:\ProgramData\NetGuard\engines"
         )));

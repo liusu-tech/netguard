@@ -167,6 +167,20 @@ Outputs are staged into `release/`:
 
 > **Proxy Core Setup**: To maintain strict license separation, third-party proxy binaries are **never** bundled in NetGuard installers. After launching NetGuard, navigate to **Proxies & Nodes -> Proxy Engine** and click **One-Click Download** (or place `mihomo.exe` / `xray.exe` into the controlled `engines/` directory).
 
+### Building macOS Release Packages (`.dmg` & `.pkg`)
+
+```bash
+# Build native architecture bundle (Apple Silicon arm64 or Intel x64)
+bash ./scripts/package-macos.sh
+
+# Build Universal binary bundle (arm64 + x86_64)
+bash ./scripts/package-macos.sh --universal
+```
+
+Outputs are staged into `release/`:
+- `release/NetGuard_0.1.0_macos-<arch>.dmg` — Drag-and-drop disk image (prompts once via Touch ID / Admin on first launch to provision `LaunchDaemon`)
+- `release/NetGuard_0.1.0_macos-<arch>.pkg` — System installer package (automatically registers `_netguard` sandbox account and `org.netguard.daemon`)
+
 ### Offline Emergency Network Recovery
 
 If an unexpected power loss or manual service termination leaves the system in a Fail-Closed kernel block state, run the standalone CLI with Administrator/root privileges to atomically roll back all firewall filters, routes, and DNS policies:

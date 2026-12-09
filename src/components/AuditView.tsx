@@ -20,7 +20,7 @@ function capBadge(support: CapabilitySupport): { label: string; cls: string } {
 
 const INVARIANTS = [
   {
-    title: '先锁墙 → 后关外部 TUN → 再启 ng0',
+    title: '先锁墙 → 后关外部 TUN → 再启隔离隧道',
     desc: '零直连空窗交接，交接期间无任何公网包可从物理网卡泄漏。',
   },
   {
@@ -52,7 +52,13 @@ export function AuditView({ status, busy, onEmergencyRestore }: AuditViewProps) 
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
             <h3 className="text-sm font-semibold">
-              平台实测保护能力矩阵（{status.capabilities.platform}）
+              平台实测保护能力矩阵（
+              {status.capabilities.platform === 'macos'
+                ? 'macOS'
+                : status.capabilities.platform === 'windows'
+                  ? 'Windows'
+                  : 'Linux'}
+              ）
             </h3>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">

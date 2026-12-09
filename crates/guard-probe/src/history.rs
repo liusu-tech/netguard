@@ -13,6 +13,16 @@ pub fn default_history_path() -> PathBuf {
                 .join("ip_history.json");
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("NetGuard")
+                .join("ip_history.json");
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("netguard").join("ip_history.json");
@@ -62,13 +72,35 @@ pub fn clear_history(path: &Path) {
 fn persist_history(path: &Path, list: &[IpHistoryEntry]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let payload = serde_json::to_string_pretty(list).unwrap_or_else(|_| "[]".into());
-    fs::write(path, payload)?;
+    let tmp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(payload.as_bytes())?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, payload)?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
     Ok(())
 }

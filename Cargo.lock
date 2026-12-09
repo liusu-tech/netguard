@@ -339,10 +339,12 @@ dependencies = [
  "clap",
  "guard-discovery",
  "guard-drivers",
+ "guard-platform-macos",
  "guard-platform-windows",
  "guard-policy",
  "guard-probe",
  "guard-protocol",
+ "libc",
  "serde_json",
  "tokio",
  "uuid",
@@ -359,6 +361,7 @@ dependencies = [
  "guard-drivers",
  "guard-engine",
  "guard-platform-linux",
+ "guard-platform-macos",
  "guard-platform-windows",
  "guard-policy",
  "guard-protocol",
@@ -378,6 +381,7 @@ dependencies = [
  "guard-policy",
  "guard-protocol",
  "guard-tun",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -441,12 +445,18 @@ dependencies = [
 name = "guard-platform-macos"
 version = "0.1.0"
 dependencies = [
+ "guard-discovery",
  "guard-drivers",
  "guard-engine",
  "guard-policy",
  "guard-protocol",
+ "guard-tun",
  "ipnet",
+ "libc",
  "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

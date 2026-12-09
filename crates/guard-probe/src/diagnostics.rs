@@ -72,7 +72,14 @@ async fn run_curl(
     follow_redirects: bool,
     timeout_secs: u64,
 ) -> CurlResponse {
-    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let curl_bin = if cfg!(windows) {
+        "curl.exe"
+    } else if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let mut cmd = Command::new(curl_bin);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: avoid flashing console windows in GUI mode
     cmd.arg("--silent")
@@ -612,7 +619,7 @@ pub async fn run_home_diagnostics(ctx: DiagnosticsContext) -> HomeDiagnosticsRep
         kernel_udp_blocked: ctx.isolation_active && ctx.guard_confirmed,
         udp_exit_ip: None,
         summary: if ctx.isolation_active && ctx.guard_confirmed {
-            "内核与 ng0 TUN 已对非代理 UDP 强制 Fail-Closed 阻断，防 WebRTC 真实 IP 泄漏。".into()
+            "内核防火墙与隔离 TUN 隧道已对非代理 UDP 强制 Fail-Closed 阻断，防 WebRTC 真实 IP 泄漏。".into()
         } else {
             "当前未处于严格隔离态，浏览器 WebRTC UDP 可能暴露本地网卡候选地址。".into()
         },

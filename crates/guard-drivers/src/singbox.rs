@@ -1,5 +1,5 @@
 use crate::{resolve_engine_binary, CoreDriver, CoreLaunchSpec, DriverError, RenderContext};
-use guard_policy::{IsolationProfile, NodeAuth, NodeSpec, ProxyProtocol};
+use guard_policy::{IsolationProfile, NodeAuth, NodeSpec, NodeTransport, ProxyProtocol};
 use guard_protocol::{CaptureMode, EngineKind};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,6 +17,9 @@ fn compile_singbox_outbound(
             "server_name": t.server_name,
             "insecure": false,
         });
+        if !t.alpn.is_empty() {
+            obj["alpn"] = json!(t.alpn);
+        }
         if let Some(fp) = &t.fingerprint {
             obj["utls"] = json!({ "enabled": true, "fingerprint": fp });
         }
@@ -105,6 +108,43 @@ fn compile_singbox_outbound(
         }
         _ => return Err(DriverError::CompileError("节点协议与凭证不匹配".into())),
     };
+    match node.transport {
+        NodeTransport::Tcp => {}
+        NodeTransport::Udp => {
+            if node.protocol != ProxyProtocol::Hysteria2 {
+                return Err(DriverError::Unsupported(
+                    "sing-box 仅对 Hysteria2 支持原生 UDP 传输层".into(),
+                ));
+            }
+        }
+        NodeTransport::Ws => {
+            let mut tr = json!({ "type": "ws" });
+            if let Some(ws) = &node.ws_opts {
+                tr["path"] = json!(ws.path);
+                if let Some(host) = &ws.host {
+                    tr["headers"] = json!({ "Host": host });
+                }
+            }
+            ob["transport"] = tr;
+        }
+        NodeTransport::Grpc => {
+            let mut tr = json!({ "type": "grpc" });
+            if let Some(grpc) = &node.grpc_opts {
+                tr["service_name"] = json!(grpc.service_name);
+            }
+            ob["transport"] = tr;
+        }
+        NodeTransport::HttpUpgrade => {
+            let mut tr = json!({ "type": "httpupgrade" });
+            if let Some(ws) = &node.ws_opts {
+                tr["path"] = json!(ws.path);
+                if let Some(host) = &ws.host {
+                    tr["host"] = json!(host);
+                }
+            }
+            ob["transport"] = tr;
+        }
+    }
     if let Some(up_tag) = detour {
         ob["detour"] = json!(up_tag);
     }

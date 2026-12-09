@@ -526,3 +526,78 @@ fn hot_switch_rollback_failure_and_commit_failure_enter_faulted_fail_closed() {
         assert_eq!(engine.status().phase, Phase::Faulted);
     }
 }
+
+#[test]
+fn recovers_directly_from_faulted_phase_without_fail_open_disable_and_emergency_never_traps() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakePlatform::new();
+    let mut engine = new_engine(dir.path(), fake.clone());
+
+    let DaemonResponse::Prepared { plan_id, .. } = engine
+        .prepare(
+            "op-f1".into(),
+            EngineKind::Xray,
+            CaptureMode::UnifiedTunSocks5,
+            sample_profile(Ipv4Addr::new(9, 9, 9, 9), 443),
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    engine.arm("op-f2".into(), &plan_id, 0).unwrap();
+    engine.activate("op-f3".into(), &plan_id, 1).unwrap();
+
+    // Simulate daemon restart against redacted WAL -> enters `Phase::Faulted` with firewall armed.
+    let fresh_fake = FakePlatform::new();
+    let mut restarted = new_engine(dir.path(), fresh_fake.clone());
+    let st = restarted.reconcile_on_startup().unwrap();
+    assert_eq!(st.phase, Phase::Faulted);
+    assert!(fresh_fake.firewall_active());
+
+    // Recover directly via `prepare -> arm -> activate` WITHOUT ever dropping the Fail-Closed firewall!
+    let DaemonResponse::Prepared {
+        plan_id: rec_plan,
+        policy_version: rec_ver,
+        ..
+    } = restarted
+        .prepare(
+            "op-rec-1".into(),
+            EngineKind::Mihomo,
+            CaptureMode::UnifiedTunSocks5,
+            sample_profile(Ipv4Addr::new(1, 1, 1, 1), 443),
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(fresh_fake.firewall_active());
+    assert_eq!(restarted.status().phase, Phase::Faulted);
+
+    let DaemonResponse::Status(armed_st) = restarted
+        .arm("op-rec-2".into(), &rec_plan, rec_ver)
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(fresh_fake.firewall_active());
+    restarted
+        .activate("op-rec-3".into(), &rec_plan, armed_st.policy_version)
+        .unwrap();
+    assert!(fresh_fake.firewall_active());
+    assert_eq!(restarted.status().phase, Phase::Active);
+
+    // Even if an unplugged NIC causes restore_dns / restore_normal_network to error,
+    // `emergency_disable` MUST unconditionally unlock the firewall and reset WAL to `Normal`!
+    fresh_fake.set_faults(FaultInjection {
+        fail_restore_dns: true,
+        fail_restore_network: true,
+        ..Default::default()
+    });
+    restarted.emergency_disable("op-emg-safe".into()).unwrap();
+    assert!(!fresh_fake.firewall_active());
+    assert_eq!(restarted.status().phase, Phase::Normal);
+}
