@@ -8,5 +8,7 @@
 *.swp
 .DS_Store
 Thumbs.db
-release/
+/release/*
+!/release/NetGuard_*_x64-setup.exe
+!/release/NetGuard_*_windows-x64-portable.zip
 src-tauri/bin/

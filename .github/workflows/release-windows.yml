@@ -2,6 +2,12 @@ name: Release Windows (.exe & Portable ZIP)
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_from_source:
+        description: "Force rebuild from source instead of using prebuilt release/ artifacts"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -11,7 +17,7 @@ permissions:
 
 jobs:
   windows-x64:
-    name: Build & Audit Windows x64 Bundles
+    name: Publish or Build Windows x64 Bundles
     runs-on: windows-latest
     defaults:
       run:
@@ -21,29 +27,70 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check for prebuilt release bundles in repository
+        id: prebuilt
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($tagVer) -or $tagVer -eq "main") {
+              $tagVer = "0.1.0"
+          }
+          $setupPath = "release/NetGuard_${tagVer}_x64-setup.exe"
+          $zipPath   = "release/NetGuard_${tagVer}_windows-x64-portable.zip"
+          $forceRebuild = "${{ inputs.rebuild_from_source }}" -eq "true"
+
+          if ((-not $forceRebuild) -and (Test-Path $setupPath) -and (Test-Path $zipPath)) {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $audit = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath))
+              try {
+                  $names = @($audit.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+                  foreach ($req in @("NetGuard.exe", "netguardd.exe", "netguard-ctl.exe", "wintun.dll", "LICENSE", "使用说明.txt", "engines/")) {
+                      if ($names -notcontains $req) { throw "Missing required portable entry: $req" }
+                  }
+                  foreach ($forbidden in @("mihomo.exe", "verge-mihomo.exe", "xray.exe", "v2ray.exe", "sing-box.exe")) {
+                      foreach ($n in $names) {
+                          if ($n.ToLowerInvariant().EndsWith($forbidden)) {
+                              throw "Forbidden third-party proxy binary found in bundle: $n"
+                          }
+                      }
+                  }
+              } finally {
+                  $audit.Dispose()
+              }
+              $sHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLower()
+              $zHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+              "use_prebuilt=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              "setup_sha256=$sHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              "zip_sha256=$zHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              Write-Host "Verified prebuilt release packages (Setup SHA256=$sHash, ZIP SHA256=$zHash)."
+          } else {
+              "use_prebuilt=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - name: Setup Node.js 20
+        if: steps.prebuilt.outputs.use_prebuilt != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: "npm"
 
       - name: Setup Rust stable (MSVC)
+        if: steps.prebuilt.outputs.use_prebuilt != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo registry & build artifacts
+        if: steps.prebuilt.outputs.use_prebuilt != 'true'
         uses: Swatinem/rust-cache@v2
 
-      - name: Run full workspace & Tauri quality gate
+      - name: Run full workspace & Tauri quality gate and build packages
+        if: steps.prebuilt.outputs.use_prebuilt != 'true'
         run: |
           npm ci
           node .\scripts\check.mjs
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml
-
-      - name: Build Windows NSIS installer (.exe) and portable zip
-        run: .\scripts\build-windows.ps1
+          .\scripts\build-windows.ps1
 
       - name: Upload Windows .exe & portable workflow artifacts
         uses: actions/upload-artifact@v4
@@ -58,6 +105,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          append_body: true
+          body: |
+            ## NetGuard Windows (x64) Release Packages
+
+            | Package | Type | SHA-256 |
+            | :--- | :--- | :--- |
+            | `NetGuard_0.1.0_x64-setup.exe` | Windows 10/11 NSIS Installer (registers `NetGuardService`) | `${{ steps.prebuilt.outputs.setup_sha256 }}` |
+            | `NetGuard_0.1.0_windows-x64-portable.zip` | Zero-install Portable Archive | `${{ steps.prebuilt.outputs.zip_sha256 }}` |
+
+            > **Note / 说明**: Third-party proxy cores (`mihomo.exe`, `xray.exe`, etc.) are not bundled. After opening NetGuard, go to **Proxies & Nodes -> Proxy Engine** and click **One-Click Download** (启动软件后在「代理与节点」点击「一键下载」即可自动安装代理核心).
           files: |
             release/NetGuard_*_x64-setup.exe
             release/NetGuard_*_windows-x64-portable.zip

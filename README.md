@@ -27,6 +27,17 @@ It adopts a **Three-Plane Decoupled Architecture** separating kernel firewall en
 
 ---
 
+## Download (Windows 10 / 11 x64)
+
+Prebuilt release packages are available directly from [**GitHub Releases**](https://github.com/liusu-tech/netguard/releases/latest) or the [`release/`](./release) folder in this repository:
+
+| Package | Description | Direct Download | SHA-256 |
+| :--- | :--- | :---: | :--- |
+| **Standard Installer** | NSIS setup (installs `NetGuardService` & desktop app) | [**NetGuard_0.1.0_x64-setup.exe**](https://github.com/liusu-tech/netguard/raw/main/release/NetGuard_0.1.0_x64-setup.exe) | `a6fb938707dff3007348ea4ca2950771881a309bb581804ab0027755587a4d91` |
+| **Portable Archive** | Zero-install green package (extract & run `NetGuard.exe`) | [**NetGuard_0.1.0_windows-x64-portable.zip**](https://github.com/liusu-tech/netguard/raw/main/release/NetGuard_0.1.0_windows-x64-portable.zip) | `996ff83cca7864a36c15a50786303514e299e6527d563e37606221a781159cbd` |
+
+---
+
 ## Key Features
 
 - **Kernel-Level Fail-Closed Isolation**

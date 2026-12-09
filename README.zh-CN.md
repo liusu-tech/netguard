@@ -27,6 +27,17 @@
 
 ---
 
+## 安装包下载（Windows 10 / 11 x64）
+
+可直接从 [**GitHub Releases 发布页**](https://github.com/liusu-tech/netguard/releases/latest) 或本仓库 [`release/`](./release) 目录一键下载正式构建产物：
+
+| 版本类型 | 说明 | 一键下载直链 | SHA-256 校验值 |
+| :--- | :--- | :---: | :--- |
+| **标准安装版（推荐）** | NSIS 安装包（自动注册 `NetGuardService` 系统服务） | [**NetGuard_0.1.0_x64-setup.exe**](https://github.com/liusu-tech/netguard/raw/main/release/NetGuard_0.1.0_x64-setup.exe) | `a6fb938707dff3007348ea4ca2950771881a309bb581804ab0027755587a4d91` |
+| **免安装绿色便携版** | 解压后直接双击 `NetGuard.exe` 即可使用 | [**NetGuard_0.1.0_windows-x64-portable.zip**](https://github.com/liusu-tech/netguard/raw/main/release/NetGuard_0.1.0_windows-x64-portable.zip) | `996ff83cca7864a36c15a50786303514e299e6527d563e37606221a781159cbd` |
+
+---
+
 ## 核心特性
 
 - **三端原生内核级 Fail-Closed 隔离**
